@@ -406,7 +406,7 @@ export default function AuthModal({ isOpen, onClose }) {
               >
                 {resendLoading ? (
                   <>
-                    <Loader2 size={13} className="spin" /> Resending...
+                    <Loader2 size={13} className="animate-spin" /> Resending...
                   </>
                 ) : resendSent ? (
                   <>

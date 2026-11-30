@@ -324,7 +324,7 @@ export default function TelegramConnectModal({ isOpen, onClose, onStatusChange }
         <div className="telegram-modal-body">
           {isLoadingStatus ? (
             <div style={{ textAlign: 'center', padding: '40px 0', color: '#9ca3af' }}>
-              <Loader2 size={32} className="spin" style={{ margin: '0 auto 12px' }} />
+              <Loader2 size={32} className="animate-spin" style={{ margin: '0 auto 12px' }} />
               <p>Checking Telegram connection status...</p>
             </div>
           ) : isConnected ? (
@@ -458,7 +458,7 @@ export default function TelegramConnectModal({ isOpen, onClose, onStatusChange }
                 }}
               >
                 {isSubmitting ? (
-                  <Loader2 size={16} className="spin" />
+                  <Loader2 size={16} className="animate-spin" />
                 ) : (
                   <LogOut size={16} />
                 )}
@@ -557,7 +557,7 @@ export default function TelegramConnectModal({ isOpen, onClose, onStatusChange }
                 <div style={{ textAlign: 'center', width: '100%' }}>
                   {isQrLoading ? (
                     <div style={{ padding: '48px 0', color: '#9ca3af' }}>
-                      <Loader2 size={34} className="spin" style={{ margin: '0 auto 14px', color: '#38bdf8' }} />
+                      <Loader2 size={34} className="animate-spin" style={{ margin: '0 auto 14px', color: '#38bdf8' }} />
                       <p style={{ margin: 0, fontSize: '0.9rem', color: '#cbd5e1' }}>Generating secure login QR code...</p>
                     </div>
                   ) : qrError ? (
@@ -628,7 +628,7 @@ export default function TelegramConnectModal({ isOpen, onClose, onStatusChange }
                           disabled={isQrLoading}
                           title="Refresh QR Code"
                         >
-                          <RefreshCw size={12} className={isQrLoading ? 'spin' : ''} />
+                          <RefreshCw size={12} className={isQrLoading ? 'animate-spin' : ''} />
                           <span>Refresh</span>
                         </button>
                       </div>
@@ -703,7 +703,7 @@ export default function TelegramConnectModal({ isOpen, onClose, onStatusChange }
                           gap: '8px',
                         }}
                       >
-                        {isSubmitting ? <Loader2 size={16} className="spin" /> : null}
+                        {isSubmitting ? <Loader2 size={16} className="animate-spin" /> : null}
                         Send Verification Code
                       </button>
                     </form>
@@ -770,7 +770,7 @@ export default function TelegramConnectModal({ isOpen, onClose, onStatusChange }
                             gap: '8px',
                           }}
                         >
-                          {isSubmitting ? <Loader2 size={16} className="spin" /> : null}
+                          {isSubmitting ? <Loader2 size={16} className="animate-spin" /> : null}
                           Verify Code
                         </button>
                       </div>
@@ -837,7 +837,7 @@ export default function TelegramConnectModal({ isOpen, onClose, onStatusChange }
                           gap: '8px',
                         }}
                       >
-                        {isSubmitting ? <Loader2 size={16} className="spin" /> : null}
+                        {isSubmitting ? <Loader2 size={16} className="animate-spin" /> : null}
                         Confirm Password
                       </button>
                     </form>

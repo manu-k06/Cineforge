@@ -1,6 +1,7 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use grammers_tl_types as tl;
 
@@ -60,6 +61,9 @@ pub struct BotProvisioningService {
     manager_bot_username: String,
     runtime_bot_token: Arc<RwLock<Option<String>>>,
     active_bot_info: Arc<RwLock<Option<PersonalBotInfo>>>,
+    active_user_id: Arc<RwLock<Option<i64>>>,
+    session_epoch: Arc<AtomicU64>,
+    provision_lock: Arc<Mutex<()>>,
     is_mock: bool,
 }
 
@@ -90,6 +94,9 @@ impl BotProvisioningService {
             manager_bot_username,
             runtime_bot_token: Arc::new(RwLock::new(None)),
             active_bot_info: Arc::new(RwLock::new(None)),
+            active_user_id: Arc::new(RwLock::new(None)),
+            session_epoch: Arc::new(AtomicU64::new(0)),
+            provision_lock: Arc::new(Mutex::new(())),
             is_mock: false,
         }
     }
@@ -106,6 +113,9 @@ impl BotProvisioningService {
                 bot_username: bot_username.to_string(),
                 status: "ready".to_string(),
             }))),
+            active_user_id: Arc::new(RwLock::new(None)),
+            session_epoch: Arc::new(AtomicU64::new(0)),
+            provision_lock: Arc::new(Mutex::new(())),
             is_mock: true,
         }
     }
@@ -144,10 +154,22 @@ impl BotProvisioningService {
         self.runtime_bot_token.read().await.clone()
     }
 
+    /// Returns the current session epoch used to cancel stale in-flight provisioning/warmup.
+    pub fn current_epoch(&self) -> u64 {
+        self.session_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Advances the session epoch (e.g. on login or disconnect), invalidating any prior warmup.
+    pub fn bump_epoch(&self) -> u64 {
+        self.session_epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
     /// Clears runtime tokens and memory state upon logout while keeping the durable bot mapping.
     pub async fn clear_runtime_tokens(&self) {
+        self.bump_epoch();
         *self.runtime_bot_token.write().await = None;
         *self.active_bot_info.write().await = None;
+        *self.active_user_id.write().await = None;
         log::info!("Personal streamer bot runtime token and active info cleared from memory.");
     }
 
@@ -169,14 +191,30 @@ impl BotProvisioningService {
             });
         }
 
-        // 1. If runtime token is already active and matches current session, return immediately
-        if let (Some(token), Some(info)) = (
-            self.runtime_bot_token.read().await.clone(),
-            self.active_bot_info.read().await.clone(),
-        ) {
-            if !token.is_empty() {
-                return Ok(info);
+        let start_epoch = self.current_epoch();
+        let _provision_guard = self.provision_lock.lock().await;
+
+        if self.current_epoch() != start_epoch {
+            return Err("Telegram session changed or disconnected during provisioning.".to_string());
+        }
+
+        // 1. If runtime token is already active and belongs to this exact user, return immediately
+        let cached_user_id = *self.active_user_id.read().await;
+        if cached_user_id == Some(user.id) {
+            if let (Some(token), Some(info)) = (
+                self.runtime_bot_token.read().await.clone(),
+                self.active_bot_info.read().await.clone(),
+            ) {
+                if !token.is_empty() {
+                    return Ok(info);
+                }
             }
+        } else if cached_user_id.is_some() {
+            // Account switched: clear previous user's in-memory credentials and streamer session
+            *self.runtime_bot_token.write().await = None;
+            *self.active_bot_info.write().await = None;
+            *self.active_user_id.write().await = None;
+            let _ = storage::delete_encrypted_streamer_session();
         }
 
         // Validate that provisioning URL uses HTTPS in production
@@ -390,7 +428,11 @@ impl BotProvisioningService {
             let _ = storage::save_encrypted_bot_mapping(&bytes);
         }
 
-        // 7. Store runtime token strictly in memory
+        if self.current_epoch() != start_epoch {
+            return Err("Telegram session changed or disconnected during provisioning.".to_string());
+        }
+
+        // 7. Store runtime token strictly in memory bound to this user_id
         *self.runtime_bot_token.write().await = Some(token_data.bot_token);
         let bot_info = PersonalBotInfo {
             bot_id: token_data.bot_id,
@@ -398,6 +440,7 @@ impl BotProvisioningService {
             status: "ready".to_string(),
         };
         *self.active_bot_info.write().await = Some(bot_info.clone());
+        *self.active_user_id.write().await = Some(user.id);
 
         Ok(bot_info)
     }

@@ -94,7 +94,16 @@ async fn check_qr(
     State(state): State<TelegramAuthState>,
 ) -> Result<Json<TelegramAuthActionResponse>, (StatusCode, Json<serde_json::Value>)> {
     match state.auth.check_qr().await {
-        Ok(res) => Ok(Json(res)),
+        Ok(res) => {
+            if res.status == "connected" {
+                crate::services::streamer_sidecar::spawn_streamer_warmup(
+                    Arc::clone(&state.auth),
+                    Arc::clone(&state.provisioning),
+                    Arc::clone(&state.sidecar),
+                );
+            }
+            Ok(Json(res))
+        }
         Err(err) => Err((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -146,7 +155,16 @@ async fn submit_code(
     }
 
     match state.auth.submit_code(&payload.code).await {
-        Ok(res) => Ok(Json(res)),
+        Ok(res) => {
+            if res.status == "connected" {
+                crate::services::streamer_sidecar::spawn_streamer_warmup(
+                    Arc::clone(&state.auth),
+                    Arc::clone(&state.provisioning),
+                    Arc::clone(&state.sidecar),
+                );
+            }
+            Ok(Json(res))
+        }
         Err(err) => Err((
             StatusCode::BAD_GATEWAY,
             Json(serde_json::json!({
@@ -172,7 +190,16 @@ async fn submit_password(
     }
 
     match state.auth.submit_password(&payload.password).await {
-        Ok(res) => Ok(Json(res)),
+        Ok(res) => {
+            if res.status == "connected" {
+                crate::services::streamer_sidecar::spawn_streamer_warmup(
+                    Arc::clone(&state.auth),
+                    Arc::clone(&state.provisioning),
+                    Arc::clone(&state.sidecar),
+                );
+            }
+            Ok(Json(res))
+        }
         Err(err) => Err((
             StatusCode::BAD_GATEWAY,
             Json(serde_json::json!({
@@ -186,8 +213,8 @@ async fn submit_password(
 async fn disconnect(
     State(state): State<TelegramAuthState>,
 ) -> Result<Json<TelegramAuthActionResponse>, (StatusCode, Json<serde_json::Value>)> {
-    // 1. Terminate running Go streamer sidecar process
-    let _ = state.sidecar.stop().await;
+    // 1. Terminate running Go streamer sidecar process and clear saved streamer session
+    let _ = state.sidecar.clear_saved_session().await;
     // 2. Clear runtime personal bot tokens from memory
     state.provisioning.clear_runtime_tokens().await;
     // 3. Disconnect user session and wipe session file (retaining durable bot mapping)

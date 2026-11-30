@@ -1,0 +1,17 @@
+Cineforge Third-Party Notices — Embedded LibVLC Runtime
+
+This distribution of Cineforge bundles official unmodified runtime binaries from
+VideoLAN VLC media player 3.0.21 (Win64):
+  - libvlc.dll
+  - libvlccore.dll
+  - plugins/ (demuxers, codecs, video/audio outputs, subtitle & stream plugins)
+
+License Information:
+  - LibVLC core is licensed under the GNU Lesser General Public License v2.1 or later (LGPLv2.1+).
+  - Several bundled VLC plugins (such as liba52, libdca, and other GPL modules) are
+    licensed under the GNU General Public License v2 or later (GPLv2+).
+  - Full license text, authors, and acknowledgements are included alongside these binaries:
+      * COPYING.txt
+      * AUTHORS.txt
+      * THANKS.txt
+  - Official VideoLAN source code and releases: https://www.videolan.org/vlc/

@@ -1,128 +1,8 @@
-import React, { useRef, useState, useEffect } from 'react'
-import { Film, AlertCircle, ChevronLeft, ChevronRight, Loader2, Sparkles, TrendingUp, Star, Play, Flame } from 'lucide-react'
+import React, { useRef, useState, useEffect, useCallback } from 'react'
+import { Film, AlertCircle, ChevronLeft, ChevronRight, Loader2, Sparkles, TrendingUp, Star, Play, Flame, RefreshCw } from 'lucide-react'
 import MovieCard from './MovieCard'
 import { getTrendingMovies, getPopularMovies, getTopRatedMovies, getRegionalMovies } from '../services/api'
-import { getOptimizedImageUrl, isOttReleased } from '../utils/helpers'
-
-// Curated verified Malayalam superhits with 100% genuine TMDb posters & backdrops
-const FALLBACK_MALAYALAM_HITS = [
-  {
-    title: 'Manjummel Boys',
-    year: '2024',
-    rating: '8.3',
-    poster_url: getOptimizedImageUrl('/bswrtewwthpsh6nABiqKevU4UBI.jpg', 'w500'),
-    backdrop_url: getOptimizedImageUrl('/zGsHpuMN412VyzJZZnQeq4lMdjF.jpg', 'w1280'),
-    overview: 'A group of friends from a small town in Kochi embark on a vacation trip to Kodaikanal where one of them gets trapped in the Guna Caves.',
-  },
-  {
-    title: 'Aavesham',
-    year: '2024',
-    rating: '8.0',
-    poster_url: getOptimizedImageUrl('/k5RWPaNjgRcNvGoawYaQHQwyctI.jpg', 'w500'),
-    backdrop_url: getOptimizedImageUrl('/sJa3WaCx3IyU7zkudlMs7lb13gt.jpg', 'w1280'),
-    overview: 'Three teenagers arrive in Bangalore for their engineering degree and get involved in a brawl with seniors. In pursuit of protection, they find an eccentric local gangster named Ranga.',
-  },
-  {
-    title: 'Premalu',
-    year: '2024',
-    rating: '7.9',
-    poster_url: getOptimizedImageUrl('/uPpmBjY3znUqGY8kYwI5xvOrSc0.jpg', 'w500'),
-    backdrop_url: getOptimizedImageUrl('/gDyLcjvmdAhmYqjCMwZ9PndnAVm.jpg', 'w1280'),
-    overview: 'Sachin pursues romance but faces difficulties as his partner pursues another ambition in Hyderabad.',
-  },
-  {
-    title: 'Bramayugam',
-    year: '2024',
-    rating: '8.1',
-    poster_url: getOptimizedImageUrl('/snQLwRrfQAl5YFKVefZq9Lbscki.jpg', 'w500'),
-    backdrop_url: getOptimizedImageUrl('/3Y5pOfxMrG8SqbIcGhYy497eOXc.jpg', 'w1280'),
-    overview: 'A folk singer in 17th century Malabar seeks refuge at a mysterious manor belonging to a sinister patriarch.',
-  },
-  {
-    title: 'The Goat Life',
-    year: '2024',
-    rating: '8.2',
-    poster_url: getOptimizedImageUrl('/l7z3Skv1xLASnUt0whC4IInaXt0.jpg', 'w500'),
-    backdrop_url: getOptimizedImageUrl('/u7GXKY7EUTBS4kQO6aXqDNXWgpd.jpg', 'w1280'),
-    overview: 'The real-life story of Najeeb, an Indian migrant worker who goes to Saudi Arabia to earn money, only to find himself trapped in the desert tending goats.',
-  },
-  {
-    title: 'Drishyam 2',
-    year: '2021',
-    rating: '8.4',
-    poster_url: getOptimizedImageUrl('/8RJBCUGE27LX06tAES4jTELN0KA.jpg', 'w500'),
-    backdrop_url: getOptimizedImageUrl('/2C6yyoCStz7jcwjINdJTF5zAbi4.jpg', 'w1280'),
-    overview: 'Six years after the events of Drishyam, Georgekutty and his family are once again under suspicion as the police reopen the investigation.',
-  },
-  {
-    title: 'Lucifer',
-    year: '2019',
-    rating: '7.5',
-    poster_url: getOptimizedImageUrl('/fXgY2RCzoIJPhPDoyKRjaaqjIZs.jpg', 'w500'),
-    backdrop_url: getOptimizedImageUrl('/8SFdD1gwynrsj3hCtINgC1EsNzB.jpg', 'w1280'),
-    overview: 'A political Godfather dies and a lot of thieves dressed in white enter the scene, initiating a ruthless battle for power.',
-  },
-  {
-    title: 'Minnal Murali',
-    year: '2021',
-    rating: '7.8',
-    poster_url: getOptimizedImageUrl('/efetKFDyptrRpoHBb103Tg3Auw5.jpg', 'w500'),
-    backdrop_url: getOptimizedImageUrl('/3la3qXbP1LNG3fV072uK2UkuZ9H.jpg', 'w1280'),
-    overview: 'A tailor gains superpowers after being struck by lightning, but must take down an unexpected foe if he is to become the savior his village needs.',
-  },
-]
-
-// Curated verified Top Rated Classics with genuine TMDb posters
-const FALLBACK_TOP_RATED_CLASSICS = [
-  {
-    title: 'The Dark Knight',
-    year: '2008',
-    rating: '9.0',
-    poster_url: getOptimizedImageUrl('/qJ2tW6WMUDux911r6m7haRef0WH.jpg', 'w500'),
-    backdrop_url: getOptimizedImageUrl('/nMKdUUepR0i5zn0y1T4CsSB5chy.jpg', 'w1280'),
-    overview: 'Batman raises the stakes in his war on crime with the help of Lt. Jim Gordon and District Attorney Harvey Dent against the Joker.',
-  },
-  {
-    title: 'Inception',
-    year: '2010',
-    rating: '8.8',
-    poster_url: getOptimizedImageUrl('/oYuLEt3zVCKq57qu2F8dT7NIa6f.jpg', 'w500'),
-    backdrop_url: getOptimizedImageUrl('/8ZTVqvKDQ8emSGUEMjsS4yHAwrp.jpg', 'w1280'),
-    overview: 'A thief who steals corporate secrets through dream-sharing technology is given the inverse task of planting an idea into the mind of a C.E.O.',
-  },
-  {
-    title: 'Interstellar',
-    year: '2014',
-    rating: '8.7',
-    poster_url: getOptimizedImageUrl('/gEU2QniE6E77NI6lCU6MxlNBvIx.jpg', 'w500'),
-    backdrop_url: getOptimizedImageUrl('/xJHokMbljvjADYdit5fK5VQsXEG.jpg', 'w1280'),
-    overview: 'When Earth becomes uninhabitable, a team of explorers undertakes the most important mission in human history: travel beyond this galaxy.',
-  },
-  {
-    title: 'Pulp Fiction',
-    year: '1994',
-    rating: '8.9',
-    poster_url: getOptimizedImageUrl('/d5iIlFn5s0ImszYzBPb8JPIfbXD.jpg', 'w500'),
-    backdrop_url: getOptimizedImageUrl('/suaEOtk1N1sgg2MTM7oZd2cfVp3.jpg', 'w1280'),
-    overview: 'The lives of two mob hitmen, a boxer, a gangster and his wife intertwine in four tales of violence and redemption.',
-  },
-  {
-    title: 'Fight Club',
-    year: '1999',
-    rating: '8.4',
-    poster_url: getOptimizedImageUrl('/pB8BM7pdSp6B6Ih7QZ4DrQ3PmJK.jpg', 'w500'),
-    backdrop_url: getOptimizedImageUrl('/hZkgoQYus5vegHoetLkCJzb17zJ.jpg', 'w1280'),
-    overview: 'An insomniac office worker and a devil-may-care soap maker form an underground fight club that evolves into something much more.',
-  },
-  {
-    title: 'The Matrix',
-    year: '1999',
-    rating: '8.7',
-    poster_url: getOptimizedImageUrl('/f89U3ADr1oiB1s9GkdPOEpXUk5H.jpg', 'w500'),
-    backdrop_url: getOptimizedImageUrl('/7c9UVPPiTPlRaKDAd92W7lcMGlU.jpg', 'w1280'),
-    overview: 'A computer hacker learns from mysterious rebels about the true nature of his reality and his role in the war against its controllers.',
-  },
-]
+import { isOttReleased } from '../utils/helpers'
 
 // Cineby Content Section Rail Component
 function HorizontalRail({ category, onSelectMovie, onQuickSearch }) {
@@ -192,7 +72,7 @@ function HorizontalRail({ category, onSelectMovie, onQuickSearch }) {
                 media_type: m.media_type,
               }}
               rank={category.isTop10 ? idx + 1 : null}
-              onSelect={() => onQuickSearch(m.title)}
+              onSelect={() => onQuickSearch(m)}
             />
           ))}
         </div>
@@ -217,34 +97,33 @@ export default function MovieGrid({
   metadataEnrichment = {},
   isLoading,
   searchQuery,
+  selectedTitleMatch = null,
+  searchError = null,
   page,
   totalPages,
   hasNextPage,
   onPageChange,
   onSelectMovie,
   onQuickSearch,
+  onChooseAnotherTitle,
 }) {
   const [rails, setRails] = useState([])
   const [isLoadingRails, setIsLoadingRails] = useState(true)
+  const [railsError, setRailsError] = useState(false)
 
-  // Fetch live, real-time movie rails from TMDb on mount with strict deduplication & release validation
-  useEffect(() => {
-    let isMounted = true
+  const fetchAllRails = useCallback(async () => {
+    try {
+      setIsLoadingRails(true)
+      setRailsError(false)
 
-    async function fetchAllRails() {
-      try {
-        setIsLoadingRails(true)
-
-        // Request live data across distinct categories
-        const [trendingRes, trendingWeekRes, popularRes, topRatedRes, regionalRes] = await Promise.allSettled([
-          getTrendingMovies('day', 1),
-          getTrendingMovies('week', 1),
-          getPopularMovies(1),
-          getTopRatedMovies(1),
-          getRegionalMovies('ml', 1),
-        ])
-
-        if (!isMounted) return
+      // Request live data across distinct categories
+      const [trendingRes, trendingWeekRes, popularRes, topRatedRes, regionalRes] = await Promise.allSettled([
+        getTrendingMovies('day', 1),
+        getTrendingMovies('week', 1),
+        getPopularMovies(1),
+        getTopRatedMovies(1),
+        getRegionalMovies('ml', 1),
+      ])
 
         const rawTrending =
           trendingRes.status === 'fulfilled' && trendingRes.value?.results?.length
@@ -295,27 +174,13 @@ export default function MovieGrid({
         // 3. Rail 3: Popular Cinema (Deduplicated against trending)
         const popularMovies = dedupe(rawPopular, 18)
 
-        // 4. Rail 4: Malayalam & Regional Spotlight (ONLY genuine regional movies)
-        let regionalMovies = dedupe(rawRegional, 18)
-        if (regionalMovies.length < 5) {
-          const validBackfill = FALLBACK_MALAYALAM_HITS.filter(
-            (m) => !seenTitles.has(m.title.toLowerCase().trim())
-          )
-          validBackfill.forEach((m) => seenTitles.add(m.title.toLowerCase().trim()))
-          regionalMovies = [...regionalMovies, ...validBackfill].slice(0, 18)
-        }
+        // 4. Rail 4: Regional Spotlight
+        const regionalMovies = dedupe(rawRegional, 18)
 
-        // 5. Rail 5: Top Rated Masterpieces (All-time classics)
-        let topRatedMovies = dedupe(rawTopRated, 18)
-        if (topRatedMovies.length < 5) {
-          const validClassics = FALLBACK_TOP_RATED_CLASSICS.filter(
-            (m) => !seenTitles.has(m.title.toLowerCase().trim())
-          )
-          validClassics.forEach((m) => seenTitles.add(m.title.toLowerCase().trim()))
-          topRatedMovies = [...topRatedMovies, ...validClassics].slice(0, 18)
-        }
+        // 5. Rail 5: Top Rated Masterpieces
+        const topRatedMovies = dedupe(rawTopRated, 18)
 
-        // Assemble Cineby's 5 signature rails
+        // Assemble Cineforge's live TMDb rails
         const dynamicRails = [
           {
             id: 'top-10',
@@ -337,7 +202,7 @@ export default function MovieGrid({
           },
           {
             id: 'regional-spotlight',
-            title: 'Only on Cineforge',
+            title: 'Regional Spotlight',
             isTop10: false,
             movies: regionalMovies,
           },
@@ -350,19 +215,20 @@ export default function MovieGrid({
         ].filter((r) => r.movies && r.movies.length > 0)
 
         setRails(dynamicRails)
+        if (dynamicRails.length === 0) {
+          setRailsError(true)
+        }
       } catch (err) {
         console.error('Failed to load discovery rails:', err)
+        setRailsError(true)
       } finally {
-        if (isMounted) setIsLoadingRails(false)
+        setIsLoadingRails(false)
       }
-    }
-
-    fetchAllRails()
-
-    return () => {
-      isMounted = false
-    }
   }, [])
+
+  useEffect(() => {
+    fetchAllRails()
+  }, [fetchAllRails])
 
   // Loading State during search
   if (isLoading) {
@@ -370,11 +236,11 @@ export default function MovieGrid({
       <div className="search-loading-container">
         <div className="section-header">
           <div>
-            <h2 className="section-title">Searching Cinema Index...</h2>
-            <p className="section-subtitle">Connecting to high-speed stream nodes</p>
+            <h2 className="section-title">Searching...</h2>
+            <p className="section-subtitle">Looking for available releases</p>
           </div>
           <span className="badge badge-red animate-pulse">
-            <Loader2 size={13} className="animate-spin" /> Scanning releases
+            <Loader2 size={13} className="animate-spin" /> Searching
           </span>
         </div>
         <div className="browse-grid">
@@ -463,24 +329,35 @@ export default function MovieGrid({
         <div className="empty-icon-wrapper">
           <AlertCircle size={36} color="var(--ember)" />
         </div>
-        <h3 className="empty-title">No releases found for "{searchQuery}"</h3>
+        <h3 className="empty-title">
+          {searchError
+            ? 'Telegram search could not be completed'
+            : selectedTitleMatch
+            ? `No files found for "${selectedTitleMatch.title}"`
+            : `No files found for "${searchQuery}"`}
+        </h3>
         <p className="empty-description">
-          We couldn't find an exact release for this query on Telegram nodes. Try searching with a cleaner title or explore one of these popular cinema releases:
+          {searchError
+            ? searchError
+            : 'Spoty Bot did not return any playable release files for this title. You can choose a different title or search again.'}
         </p>
-        <div className="empty-suggestions-container">
-          <span className="empty-suggestions-label">Popular Releases:</span>
-          <div className="empty-suggestions-pills">
-            {popularSuggestions.map((title) => (
-              <button
-                key={title}
-                type="button"
-                className="empty-suggestion-pill"
-                onClick={() => onQuickSearch && onQuickSearch(title)}
-              >
-                {title}
-              </button>
-            ))}
-          </div>
+        <div style={{ display: 'flex', gap: '10px', justifyContent: 'center', marginTop: '16px', flexWrap: 'wrap' }}>
+          {onChooseAnotherTitle && (
+            <button
+              type="button"
+              className="button button-primary"
+              onClick={onChooseAnotherTitle}
+            >
+              Choose Different Title
+            </button>
+          )}
+          <button
+            type="button"
+            className="button button-secondary"
+            onClick={() => onQuickSearch && onQuickSearch(selectedTitleMatch || searchQuery)}
+          >
+            Search Again
+          </button>
         </div>
       </div>
     )
@@ -517,6 +394,28 @@ export default function MovieGrid({
             </div>
           </div>
         ))}
+      </div>
+    )
+  }
+
+  // Plain-language error state with Retry if discovery rails failed to load
+  if (railsError && rails.length === 0) {
+    return (
+      <div className="home-hero-fallback" style={{ margin: '24px 0' }}>
+        <div className="hero-fallback-content">
+          <h2>Movies couldn&apos;t be loaded</h2>
+          <p>Check your internet connection and try again.</p>
+        </div>
+        <div className="hero-fallback-actions">
+          <button
+            type="button"
+            className="button button-primary"
+            onClick={fetchAllRails}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}
+          >
+            <RefreshCw size={15} /> Retry
+          </button>
+        </div>
       </div>
     )
   }

@@ -30,13 +30,8 @@ export default function Footer({ onTabChange, isBackendOnline = true }) {
               <strong>Cineforge</strong>
             </div>
             <p className="footer-brand-desc">
-              Next-generation cinema aggregator. Stream high-bitrate movies and television directly from
-              Telegram bot nodes with seamless multi-audio playback and zero subscriptions.
+              Stream movies and shows directly from Telegram with multi-audio playback and zero subscriptions.
             </p>
-            <div className={`footer-status-badge ${isBackendOnline ? 'online' : 'offline'}`}>
-              <span className="footer-status-dot" />
-              <span>{isBackendOnline ? 'All Nodes Operational' : 'Node Reconnecting'}</span>
-            </div>
           </div>
 
           {/* Column 2: Explore Navigation */}

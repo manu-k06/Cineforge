@@ -2850,41 +2850,41 @@ button:active,
 .streamvibe-player-box {
   position: relative;
   width: 100%;
-  aspect-ratio: 16 / 9;
-  max-height: 80vh;
+  min-height: 500px;
+  height: min(76vh, 680px);
   background-color: #000000;
   border-radius: var(--radius-xl);
   overflow: hidden;
   border: 1px solid var(--border-subtle);
   box-shadow: 0 12px 60px rgba(0, 0, 0, 0.95);
   display: flex;
-  align-items: center;
-  justify-content: center;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
   user-select: none;
 }
 
-.streamvibe-player-box:fullscreen {
-  border-radius: 0;
-  width: 100vw;
-  height: 100vh;
-  max-height: 100vh;
-  border: none;
-}
-
-.streamvibe-player-box:-webkit-full-screen {
-  border-radius: 0;
-  width: 100vw;
-  height: 100vh;
-  max-height: 100vh;
-  border: none;
-}
-
+.streamvibe-player-box:fullscreen,
+.streamvibe-player-box:-webkit-full-screen,
 .streamvibe-player-box.fullscreen-mode {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
   border-radius: 0;
   width: 100vw;
   height: 100vh;
   max-height: 100vh;
   border: none;
+}
+
+.libvlc-video-viewport {
+  position: relative;
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 0;
+  background-color: #000000;
+  cursor: pointer;
+  z-index: 2;
 }
 
 .player-ambient-glow {
@@ -2942,19 +2942,54 @@ button:active,
   margin-left: 4px;
 }
 
-/* Custom StreamVibe Controls Bar */
+/* Custom StreamVibe Controls Bar (docked below LibVLC HWND so controls are never occluded) */
 .streamvibe-controls-bar {
-  position: absolute;
-  bottom: 0;
-  left: 0;
-  right: 0;
+  position: relative;
+  flex-shrink: 0;
   z-index: 5;
-  background: linear-gradient(to top, rgba(10, 10, 10, 0.95) 0%, rgba(10, 10, 10, 0.75) 60%, transparent 100%);
-  padding: 24px 28px 16px 28px;
+  background: linear-gradient(180deg, rgba(16, 16, 20, 0.96) 0%, rgba(10, 10, 13, 0.99) 100%);
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  padding: 14px 24px 16px 24px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  transition: opacity 0.3s ease, transform 0.3s ease;
+  gap: 10px;
+  transition: opacity 0.2s ease;
+}
+
+.streamvibe-player-box.fullscreen-mode .streamvibe-controls-bar.hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.subtitles-docked-panel {
+  position: relative;
+  flex-shrink: 0;
+  z-index: 6;
+  background: rgba(14, 15, 20, 0.98);
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  padding: 14px 24px 16px;
+  max-height: 260px;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 16px;
+}
+
+.subtitles-docked-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.subtitles-docked-col-title {
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: rgba(255, 255, 255, 0.6);
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .streamvibe-controls-bar.hidden {

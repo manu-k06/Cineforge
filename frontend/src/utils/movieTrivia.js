@@ -113,13 +113,13 @@ const CURATED_TRIVIA = {
   ],
 }
 
-// Atmospheric cinema loader statuses
+// Plain-language player loading steps
 export const CINEMA_CALIBRATION_STEPS = [
-  "Initializing high-speed media pipeline...",
-  "Calibrating 4K cinema stream & dynamic bitrate...",
-  "Tuning spatial Dolby Atmos multi-channel audio...",
-  "Mounting soft subtitle tracks & video container...",
-  "Opening theater doors — starting playback...",
+  "Finding the file...",
+  "Checking stream availability...",
+  "Preparing playback...",
+  "Loading player...",
+  "Starting the player...",
 ]
 
 // Generic fallback trivia for any film based on cinematic craftsmanship

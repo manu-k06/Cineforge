@@ -11,12 +11,14 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tower_http::cors::CorsLayer;
 
+use crate::api::library::create_library_router;
 use crate::api::metadata::create_metadata_router;
 use crate::api::search::create_search_router;
 use crate::api::stream::create_stream_router;
 use crate::api::telegram::create_telegram_auth_router_with_services;
 use crate::config::ServerConfig;
 use crate::services::bot_provisioning::BotProvisioningService;
+use crate::services::library_db::LibraryDbService;
 use crate::services::streamer_sidecar::StreamerSidecarService;
 use crate::services::telegram_auth::TelegramAuthService;
 use crate::services::telegram_delivery::TelegramDeliveryService;
@@ -61,7 +63,7 @@ fn build_restricted_cors() -> CorsLayer {
 
     CorsLayer::new()
         .allow_origin(allowed_origins)
-        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
         .allow_headers(tower_http::cors::Any)
 }
 
@@ -73,6 +75,7 @@ pub fn create_router_with_services(
     telegram_delivery_service: Arc<TelegramDeliveryService>,
     streamer_sidecar_service: Arc<StreamerSidecarService>,
     bot_provisioning_service: Arc<BotProvisioningService>,
+    library_db_service: Arc<LibraryDbService>,
     axum_port: u16,
 ) -> Router {
     Router::new()
@@ -89,7 +92,12 @@ pub fn create_router_with_services(
         )
         .nest(
             "/api",
-            create_search_router(telegram_search_service, telegram_delivery_service, axum_port),
+            create_search_router(telegram_search_service, telegram_delivery_service, axum_port)
+                .merge(create_library_router(library_db_service)),
+        )
+        .nest(
+            "/api/subtitles",
+            crate::api::subtitles::create_subtitles_router(),
         )
         .merge(create_stream_router(streamer_sidecar_service))
         .layer(build_restricted_cors())
@@ -112,6 +120,16 @@ pub fn create_test_router_with_services(
         Arc::clone(&sidecar),
         Arc::clone(&provisioning),
     ));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let library_db = Arc::new(
+        LibraryDbService::new_with_path(
+            std::env::temp_dir().join(format!("cineforge_router_test_{nanos}.db")),
+        )
+        .expect("Failed to initialize test LibraryDbService"),
+    );
     create_router_with_services(
         tmdb_service,
         telegram_auth_service,
@@ -119,12 +137,25 @@ pub fn create_test_router_with_services(
         delivery,
         sidecar,
         provisioning,
+        library_db,
         59199,
     )
 }
 
 /// Builds the Axum router with health, metadata, telegram auth, search, delivery, and streaming endpoints.
 pub fn create_router(bound_port: u16) -> (Router, Arc<StreamerSidecarService>) {
+    let (router, sidecar, _, _) = create_router_with_warmup_handles(bound_port);
+    (router, sidecar)
+}
+
+fn create_router_with_warmup_handles(
+    bound_port: u16,
+) -> (
+    Router,
+    Arc<StreamerSidecarService>,
+    Arc<TelegramAuthService>,
+    Arc<BotProvisioningService>,
+) {
     crate::config::load_env_files();
     let tmdb_config = TmdbConfig::default();
     let tmdb_service = Arc::new(TmdbService::new(tmdb_config));
@@ -137,18 +168,27 @@ pub fn create_router(bound_port: u16) -> (Router, Arc<StreamerSidecarService>) {
         Arc::clone(&streamer_sidecar_service),
         Arc::clone(&bot_provisioning_service),
     ));
+    let library_db_service = Arc::new(
+        LibraryDbService::new().expect("Failed to initialize local SQLite library database"),
+    );
 
     let router = create_router_with_services(
         tmdb_service,
-        telegram_auth_service,
+        Arc::clone(&telegram_auth_service),
         telegram_search_service,
         telegram_delivery_service,
         Arc::clone(&streamer_sidecar_service),
-        bot_provisioning_service,
+        Arc::clone(&bot_provisioning_service),
+        library_db_service,
         bound_port,
     );
 
-    (router, streamer_sidecar_service)
+    (
+        router,
+        streamer_sidecar_service,
+        telegram_auth_service,
+        bot_provisioning_service,
+    )
 }
 
 /// Starts the embedded Axum HTTP service bound strictly to loopback (127.0.0.1).
@@ -169,10 +209,15 @@ pub async fn start_server(config: ServerConfig) -> Result<RunningServer, Box<dyn
     };
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let (router, streamer_sidecar) = create_router(bound_port);
+    let (router, streamer_sidecar, telegram_auth, bot_provisioning) =
+        create_router_with_warmup_handles(bound_port);
 
-    // Note: Do not eagerly start the Go streamer sidecar without a personal bot token.
-    // It is started on-demand with the user's runtime personal bot token during media delivery.
+    // Warm up the personal streamer bot and Go sidecar in the background if Telegram is already connected.
+    crate::services::streamer_sidecar::spawn_streamer_warmup(
+        telegram_auth,
+        bot_provisioning,
+        Arc::clone(&streamer_sidecar),
+    );
     let sidecar_for_shutdown = Arc::clone(&streamer_sidecar);
 
     // Spawn server in a background Tokio task with graceful shutdown
@@ -783,5 +828,107 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(json["channel_requirement"].is_object());
         assert_eq!(json["channel_requirement"]["required"], true);
+    }
+
+    #[tokio::test]
+    async fn test_subtitles_demo_vtt_endpoint() {
+        let tmdb = Arc::new(TmdbService::new(TmdbConfig::default()));
+        let telegram = Arc::new(TelegramAuthService::new_mock());
+        let search = Arc::new(TelegramSearchService::new(Arc::clone(&telegram)));
+        let app = create_test_router_with_services(tmdb, telegram, search);
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/subtitles/demo.vtt?title=Inception&lang=en")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("text/vtt; charset=utf-8")
+        );
+        let body = to_bytes(res.into_body(), 1024 * 16).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.starts_with("WEBVTT"));
+        assert!(text.contains("Inception"));
+    }
+
+    #[tokio::test]
+    async fn test_library_sqlite_history_and_watchlist_endpoints() {
+        let tmdb = Arc::new(TmdbService::new(TmdbConfig::default()));
+        let telegram = Arc::new(TelegramAuthService::new_mock());
+        let search = Arc::new(TelegramSearchService::new(Arc::clone(&telegram)));
+        let app = create_test_router_with_services(tmdb, telegram, search);
+
+        // Save history item
+        let save_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/history?profile=local")
+                    .header("Content-Type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "title": "Inception",
+                            "year": "2010",
+                            "progress_seconds": 95.0,
+                            "duration_seconds": 1000.0
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_res.status(), StatusCode::OK);
+
+        // Fetch history
+        let get_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/history?profile=local")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_res.status(), StatusCode::OK);
+        let body = to_bytes(get_res.into_body(), 1024 * 16).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["history"].as_array().unwrap().len(), 1);
+        assert_eq!(json["history"][0]["title"], "Inception");
+
+        // Migrate legacy watchlist item
+        let mig_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/history/migrate?profile=local")
+                    .header("Content-Type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "history": [],
+                            "watchlist": [{ "title": "Interstellar", "year": "2014", "genres": ["Sci-Fi"] }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mig_res.status(), StatusCode::OK);
+        let mig_body = to_bytes(mig_res.into_body(), 1024 * 16).await.unwrap();
+        let mig_json: serde_json::Value = serde_json::from_slice(&mig_body).unwrap();
+        assert_eq!(mig_json["watchlist_migrated"], 1);
     }
 }

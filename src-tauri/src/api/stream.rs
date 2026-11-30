@@ -47,6 +47,18 @@ pub async fn stream_media_handler(
         upstream_url.push_str(&format!("&raw={raw}"));
     }
 
+    let range_hdr = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("none")
+        .to_string();
+    let req_start = std::time::Instant::now();
+    log::info!(
+        "[timing] Local stream request: /api/stream/{} (range={})",
+        message_id,
+        range_hdr
+    );
+
     let mut req_builder = state.client.get(&upstream_url);
 
     // Forward Range header for video timeline seeking / scrubbing
@@ -57,6 +69,12 @@ pub async fn stream_media_handler(
     }
 
     let upstream_resp = req_builder.send().await.map_err(|e| {
+        log::warn!(
+            "[timing] Local stream upstream failed: /api/stream/{} after {}ms: {}",
+            message_id,
+            req_start.elapsed().as_millis(),
+            e
+        );
         (
             StatusCode::BAD_GATEWAY,
             format!("Failed to connect to media streamer: {e}"),
@@ -64,12 +82,67 @@ pub async fn stream_media_handler(
     })?;
 
     let status = upstream_resp.status();
+    log::info!(
+        "[timing] Local stream upstream connected: /api/stream/{} status={} at {}ms",
+        message_id,
+        status.as_u16(),
+        req_start.elapsed().as_millis()
+    );
     let resp_headers = upstream_resp.headers().clone();
 
-    // Convert upstream chunked byte stream into Axum streaming body
-    let body_stream = upstream_resp.bytes_stream().map_err(|e| {
-        std::io::Error::new(std::io::ErrorKind::Other, e)
+    // Convert upstream chunked byte stream into Axum streaming body and measure throughput
+    struct StreamThroughputLogger {
+        message_id: i64,
+        req_start: std::time::Instant,
+        total_bytes: Arc<std::sync::atomic::AtomicU64>,
+    }
+    impl Drop for StreamThroughputLogger {
+        fn drop(&mut self) {
+            let bytes = self.total_bytes.load(std::sync::atomic::Ordering::Relaxed);
+            let elapsed_ms = self.req_start.elapsed().as_millis();
+            if bytes > 0 {
+                let mb_per_sec = if elapsed_ms > 0 {
+                    (bytes as f64 / (1024.0 * 1024.0)) / (elapsed_ms as f64 / 1000.0)
+                } else {
+                    0.0
+                };
+                log::info!(
+                    "[timing] Local stream ended: /api/stream/{} ({} bytes in {}ms, {:.2} MB/s)",
+                    self.message_id,
+                    bytes,
+                    elapsed_ms,
+                    mb_per_sec
+                );
+            }
+        }
+    }
+
+    let first_chunk_logged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let first_chunk_flag = Arc::clone(&first_chunk_logged);
+    let total_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let total_bytes_counter = Arc::clone(&total_bytes);
+    let throughput_guard = Arc::new(StreamThroughputLogger {
+        message_id,
+        req_start,
+        total_bytes: Arc::clone(&total_bytes),
     });
+
+    let body_stream = upstream_resp
+        .bytes_stream()
+        .map_ok(move |bytes| {
+            let _keep_guard = &throughput_guard;
+            total_bytes_counter.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            if !first_chunk_flag.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                log::info!(
+                    "[timing] Local stream first data arrived: /api/stream/{} ({} bytes) at {}ms",
+                    message_id,
+                    bytes.len(),
+                    req_start.elapsed().as_millis()
+                );
+            }
+            bytes
+        })
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e));
     let body = Body::from_stream(body_stream);
 
     let mut response = Response::builder();

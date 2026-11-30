@@ -1,6 +1,6 @@
-import React, { useState, useEffect, useRef } from 'react'
-import { Search, X, Loader2, Film, Star, ChevronDown, Check } from 'lucide-react'
-import { getSearchSuggestions } from '../services/api'
+import React, { useState, useEffect, useRef, useCallback } from 'react'
+import { Search, X, Loader2, Film, Star, ChevronDown, Check, RefreshCw } from 'lucide-react'
+import { searchTmdbTitles } from '../services/api'
 
 const QUICK_SUGGESTIONS = [
   'Avengers',
@@ -19,27 +19,69 @@ const FILTER_OPTIONS = [
   { id: 'tv', label: 'TV Shows' },
 ]
 
-export default function SearchModal({ isOpen, onClose, onSearch, onSelectMovie }) {
+export default function SearchModal({
+  isOpen,
+  initialQuery = '',
+  onClose,
+  onSelectTitle,
+}) {
   const [query, setQuery] = useState('')
   const [selectedFilter, setSelectedFilter] = useState(FILTER_OPTIONS[0])
   const [isFilterOpen, setIsFilterOpen] = useState(false)
-  const [suggestions, setSuggestions] = useState([])
-  const [isLoadingSuggestions, setIsLoadingSuggestions] = useState(false)
+  const [titleMatches, setTitleMatches] = useState([])
+  const [isLoadingTitles, setIsLoadingTitles] = useState(false)
+  const [searchError, setSearchError] = useState(null)
+  const [hasSearched, setHasSearched] = useState(false)
   const inputRef = useRef(null)
   const filterRef = useRef(null)
+  const requestSeqRef = useRef(0)
 
-  // Focus input automatically when modal opens
+  const runTitleSearch = useCallback(async (searchText, filterId) => {
+    const trimmed = (searchText || '').trim()
+    if (trimmed.length < 2) {
+      setTitleMatches([])
+      setSearchError(null)
+      setHasSearched(false)
+      return
+    }
+
+    const seq = ++requestSeqRef.current
+    setIsLoadingTitles(true)
+    setSearchError(null)
+    try {
+      const data = await searchTmdbTitles(trimmed, filterId, 1)
+      if (seq !== requestSeqRef.current) return
+      setTitleMatches(Array.isArray(data?.results) ? data.results.slice(0, 12) : [])
+      setHasSearched(true)
+    } catch (err) {
+      if (seq !== requestSeqRef.current) return
+      setTitleMatches([])
+      setSearchError(err?.message || 'Could not search titles. Please try again.')
+      setHasSearched(true)
+    } finally {
+      if (seq === requestSeqRef.current) {
+        setIsLoadingTitles(false)
+      }
+    }
+  }, [])
+
+  // Focus input automatically when modal opens (and populate initialQuery if provided)
   useEffect(() => {
     if (isOpen) {
+      if (initialQuery) {
+        setQuery(initialQuery)
+      }
       setTimeout(() => {
         inputRef.current?.focus()
       }, 80)
     } else {
       setQuery('')
-      setSuggestions([])
+      setTitleMatches([])
+      setSearchError(null)
+      setHasSearched(false)
       setIsFilterOpen(false)
     }
-  }, [isOpen])
+  }, [isOpen, initialQuery])
 
   // Close modal on Escape key
   useEffect(() => {
@@ -71,69 +113,43 @@ export default function SearchModal({ isOpen, onClose, onSearch, onSelectMovie }
     return () => document.removeEventListener('mousedown', handleClickOutside)
   }, [isFilterOpen])
 
-  // Debounced live autocomplete
+  // Debounced live TMDb title search
   useEffect(() => {
+    if (!isOpen) return
     const trimmed = query.trim()
     if (trimmed.length < 2) {
-      setSuggestions([])
+      setTitleMatches([])
+      setSearchError(null)
+      setHasSearched(false)
       return
     }
 
-    const timer = setTimeout(async () => {
-      setIsLoadingSuggestions(true)
-      try {
-        const results = await getSearchSuggestions(trimmed, 6)
-        let filtered = results
-        if (selectedFilter.id === 'movie') {
-          filtered = results.filter((r) => r.media_type?.toLowerCase().includes('movie'))
-        } else if (selectedFilter.id === 'tv') {
-          filtered = results.filter((r) => r.media_type?.toLowerCase().includes('tv') || r.media_type?.toLowerCase().includes('show'))
-        }
-        setSuggestions(filtered)
-      } catch {
-        setSuggestions([])
-      } finally {
-        setIsLoadingSuggestions(false)
-      }
-    }, 180)
+    const timer = setTimeout(() => {
+      runTitleSearch(trimmed, selectedFilter.id)
+    }, 220)
 
     return () => clearTimeout(timer)
-  }, [query, selectedFilter])
+  }, [isOpen, query, selectedFilter, runTitleSearch])
 
   if (!isOpen) return null
 
   const handleSubmit = (e) => {
     e?.preventDefault()
-    if (query.trim()) {
-      onSearch(query.trim())
-      onClose()
+    if (query.trim().length >= 1) {
+      runTitleSearch(query.trim(), selectedFilter.id)
     }
   }
 
-  const handleSuggestionClick = (item) => {
-    if (onSelectMovie) {
-      onSelectMovie({
-        title: item.title,
-        metadata: item,
-        candidates: [
-          {
-            title: item.title,
-            display_text: `${item.title} (${item.year || '2024'}) - 1080P Multi-Audio`,
-            quality: '1080P',
-            language: 'Multi-Audio',
-          },
-        ],
-      })
-    } else {
-      onSearch(item.title)
+  const handleTitleClick = (item) => {
+    if (onSelectTitle) {
+      onSelectTitle(item)
     }
     onClose()
   }
 
-  const handleChipClick = (suggestion) => {
-    setQuery(suggestion)
-    onSearch(suggestion)
-    onClose()
+  const handleChipClick = (chipTitle) => {
+    setQuery(chipTitle)
+    runTitleSearch(chipTitle, selectedFilter.id)
   }
 
   return (
@@ -144,7 +160,7 @@ export default function SearchModal({ isOpen, onClose, onSearch, onSelectMovie }
       >
         {/* Modal Header */}
         <div className="search-modal-header">
-          <h3 className="search-modal-title">Search the library</h3>
+          <h3 className="search-modal-title">Search titles</h3>
           <button
             type="button"
             className="search-modal-close-btn"
@@ -163,7 +179,7 @@ export default function SearchModal({ isOpen, onClose, onSearch, onSelectMovie }
               ref={inputRef}
               type="text"
               className="search-modal-input"
-              placeholder="Search movies and TV shows"
+              placeholder="Search movies and TV shows..."
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
@@ -171,7 +187,12 @@ export default function SearchModal({ isOpen, onClose, onSearch, onSelectMovie }
               <button
                 type="button"
                 className="search-modal-clear-btn"
-                onClick={() => setQuery('')}
+                onClick={() => {
+                  setQuery('')
+                  setTitleMatches([])
+                  setSearchError(null)
+                  setHasSearched(false)
+                }}
                 title="Clear input"
               >
                 <X size={15} />
@@ -213,69 +234,97 @@ export default function SearchModal({ isOpen, onClose, onSearch, onSelectMovie }
         </form>
 
         {/* Subtext info */}
-        <p className="search-modal-subtext">Search by a title, person, or collection.</p>
+        <p className="search-modal-subtext">
+          Choose a movie or TV show first, then pick an available release file.
+        </p>
 
-        {/* Live Instant Results */}
-        {isLoadingSuggestions && (
+        {/* Loading State */}
+        {isLoadingTitles && (
           <div className="search-modal-loading">
             <Loader2 size={18} className="animate-spin text-ember" />
-            <span>Searching titles...</span>
+            <span>Finding matching titles...</span>
           </div>
         )}
 
-        {suggestions.length > 0 && (
+        {/* Error & Retry State */}
+        {!isLoadingTitles && searchError && (
+          <div className="search-modal-loading" style={{ justifyContent: 'space-between', gap: '12px' }}>
+            <span>{searchError}</span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => runTitleSearch(query, selectedFilter.id)}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}
+            >
+              <RefreshCw size={13} /> Retry
+            </button>
+          </div>
+        )}
+
+        {/* No-Match State */}
+        {!isLoadingTitles && !searchError && hasSearched && titleMatches.length === 0 && (
+          <div className="search-modal-loading">
+            <span>
+              No matching movies or TV shows found for &ldquo;{query.trim()}&rdquo;. Try another title or filter.
+            </span>
+          </div>
+        )}
+
+        {/* TMDb Title Matches */}
+        {!isLoadingTitles && !searchError && titleMatches.length > 0 && (
           <div className="search-modal-results">
-            {suggestions.map((item) => (
-              <div
-                key={item.id || item.title}
-                className="search-modal-result-item"
-                onClick={() => handleSuggestionClick(item)}
-              >
-                {item.poster_url ? (
-                  <img
-                    src={item.poster_url}
-                    alt={item.title}
-                    className="search-result-poster"
-                    loading="lazy"
-                  />
-                ) : (
-                  <div className="search-result-poster-fallback">
-                    <Film size={18} opacity={0.4} />
-                  </div>
-                )}
-                <div className="search-result-info">
-                  <strong className="search-result-title">{item.title}</strong>
-                  <div className="search-result-meta">
-                    {item.rating && (
-                      <span className="search-result-rating">
-                        <Star size={11} fill="currentColor" /> {item.rating}
-                      </span>
-                    )}
-                    {item.year && <span>{item.year}</span>}
-                    {item.media_type && (
-                      <span className="search-result-badge">{item.media_type}</span>
-                    )}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className="search-result-action-btn"
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    handleSuggestionClick(item)
-                  }}
+            {titleMatches.map((item) => {
+              const typeLabel = item.media_type === 'tv' ? 'TV Series' : 'Movie'
+              return (
+                <div
+                  key={`${item.media_type}-${item.tmdb_id}`}
+                  className="search-modal-result-item"
+                  onClick={() => handleTitleClick(item)}
                 >
-                  Play
-                </button>
-              </div>
-            ))}
+                  {item.poster_url ? (
+                    <img
+                      src={item.poster_url}
+                      alt={item.title}
+                      className="search-result-poster"
+                      loading="lazy"
+                    />
+                  ) : (
+                    <div className="search-result-poster-fallback">
+                      <Film size={18} opacity={0.4} />
+                    </div>
+                  )}
+                  <div className="search-result-info">
+                    <strong className="search-result-title">{item.title}</strong>
+                    <div className="search-result-meta">
+                      {item.year && <span>{item.year}</span>}
+                      <span className="search-result-badge">{typeLabel}</span>
+                      {item.rating && (
+                        <span className="search-result-rating">
+                          <Star size={11} fill="currentColor" /> {item.rating}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="search-result-action-btn"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      handleTitleClick(item)
+                    }}
+                  >
+                    Find Files
+                  </button>
+                </div>
+              )
+            })}
           </div>
         )}
 
         {/* Quick Search Chips */}
-        {suggestions.length === 0 && !isLoadingSuggestions && (
+        {!isLoadingTitles && !hasSearched && titleMatches.length === 0 && (
           <div className="search-modal-quick-chips">
-            <span className="quick-chips-label">Quick search:</span>
+            <span className="quick-chips-label">Popular searches:</span>
             <div className="quick-chips-list">
               {QUICK_SUGGESTIONS.map((item) => (
                 <button

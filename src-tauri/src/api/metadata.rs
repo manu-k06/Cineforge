@@ -8,8 +8,10 @@ use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
 
-use crate::models::metadata::{MetadataStatusResponse, MovieMetadata, TrendingMoviesResponse};
-use crate::services::tmdb::TmdbService;
+use crate::models::metadata::{
+    MetadataStatusResponse, MovieMetadata, TmdbTitleSearchResponse, TrendingMoviesResponse,
+};
+use crate::services::tmdb::{TmdbService, TmdbTitleSearchError};
 
 #[derive(Debug, Deserialize)]
 pub struct MovieQuery {
@@ -110,9 +112,53 @@ async fn get_discover(
     Json(tmdb.discover_movies(&query.language, &query.sort_by, page).await)
 }
 
+#[derive(Debug, Deserialize)]
+pub struct TitleSearchQuery {
+    pub q: Option<String>,
+    #[serde(rename = "type")]
+    pub media_type: Option<String>,
+    #[serde(default = "default_page")]
+    pub page: i64,
+}
+
+async fn search_titles(
+    State(tmdb): State<Arc<TmdbService>>,
+    Query(query): Query<TitleSearchQuery>,
+) -> Result<Json<TmdbTitleSearchResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let q = query.q.unwrap_or_default().trim().to_string();
+    if q.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "detail": "Search query 'q' is required." })),
+        ));
+    }
+
+    let page = query.page.clamp(1, 10);
+    match tmdb.search_titles(&q, query.media_type.as_deref(), page).await {
+        Ok(res) => Ok(Json(res)),
+        Err(TmdbTitleSearchError::NotConfigured) => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "detail": "TMDb title search is not configured. Add TMDB_API_KEY in your .env file."
+            })),
+        )),
+        Err(TmdbTitleSearchError::RateLimited(secs)) => Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "detail": format!("TMDb rate limit reached. Please wait {} seconds and try again.", secs)
+            })),
+        )),
+        Err(TmdbTitleSearchError::Upstream(msg)) => Err((
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "detail": msg })),
+        )),
+    }
+}
+
 pub fn create_metadata_router(tmdb: Arc<TmdbService>) -> Router {
     Router::new()
         .route("/status", get(get_status))
+        .route("/search", get(search_titles))
         .route("/movie", get(get_movie))
         .route("/trending", get(get_trending))
         .route("/popular", get(get_popular))

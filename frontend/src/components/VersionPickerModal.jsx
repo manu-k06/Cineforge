@@ -118,9 +118,8 @@ export default function VersionPickerModal({ group, onClose, onSelectCandidate }
     {
       id: 'uhd',
       title: '4K Ultra HD',
-      subtitle: 'Crisp 2160p resolution with high dynamic range & surround audio',
-      badge: 'CINEMA 4K',
-      badgeClass: 'badge-gold',
+      badge: null,
+      badgeClass: '',
       candidate: bestUhd,
       count: uhdCandidates.length,
       recommended: false,
@@ -128,8 +127,7 @@ export default function VersionPickerModal({ group, onClose, onSelectCandidate }
     {
       id: 'fhd',
       title: '1080p Full HD',
-      subtitle: 'Optimal high-bitrate streaming with zero buffering & rich audio',
-      badge: 'RECOMMENDED',
+      badge: 'Recommended',
       badgeClass: 'badge-recommended',
       candidate: bestFhd,
       count: fhdCandidates.length,
@@ -137,10 +135,9 @@ export default function VersionPickerModal({ group, onClose, onSelectCandidate }
     },
     {
       id: 'hd',
-      title: '720p Fast Stream',
-      subtitle: 'Quick loading format optimized for mobile or slower connections',
-      badge: 'FAST STREAM',
-      badgeClass: 'badge-silver',
+      title: '720p HD',
+      badge: null,
+      badgeClass: '',
       candidate: bestHd,
       count: hdCandidates.length,
       recommended: false,
@@ -153,12 +150,9 @@ export default function VersionPickerModal({ group, onClose, onSelectCandidate }
         {/* Modal Header */}
         <div className="modal-header">
           <div className="modal-title-box">
-            <span className="badge badge-red">
-              <Film size={12} /> STREAM SELECTOR
-            </span>
             <h2 className="modal-title">{group.title}</h2>
             <p className="modal-subtitle">
-              Choose your preferred viewing quality and audio track. We automatically select the cleanest stream.
+              Choose quality and audio language to play.
             </p>
           </div>
           <button className="btn-icon modal-close-btn" onClick={onClose} title="Close">
@@ -171,7 +165,7 @@ export default function VersionPickerModal({ group, onClose, onSelectCandidate }
           <div className="language-selector-section">
             <div className="lang-section-header">
               <span className="lang-header-label">
-                <Globe size={14} /> AUDIO TRACKS ({allCandidates.length} Streams)
+                <Globe size={14} /> Audio ({allCandidates.length} files)
               </span>
             </div>
             <div className="language-tabs-bar">
@@ -218,7 +212,11 @@ export default function VersionPickerModal({ group, onClose, onSelectCandidate }
                   onClick={() => onSelectCandidate(cand)}
                 >
                   <div className="tier-card-top">
-                    <span className={`badge ${tier.badgeClass}`}>{tier.badge}</span>
+                    {tier.badge ? (
+                      <span className={`badge ${tier.badgeClass}`}>{tier.badge}</span>
+                    ) : (
+                      <span />
+                    )}
                     {displaySize && (
                       <span className="tier-size">
                         <HardDrive size={13} /> {displaySize}
@@ -228,21 +226,15 @@ export default function VersionPickerModal({ group, onClose, onSelectCandidate }
 
                   <div className="tier-card-body">
                     <h3 className="tier-title">{tier.title}</h3>
-                    <p className="tier-desc">{tier.subtitle}</p>
 
                     <div className="tier-tags">
                       <span className={`badge badge-sm ${langInfo.cls}`}>
                         {langInfo.flag} {cand.language || langInfo.label}
                       </span>
                       {cand.container && <span className="badge badge-sm">{cand.container.toUpperCase()}</span>}
-                      {meta.tags.slice(0, 2).map((t) => (
-                        <span key={t} className="badge badge-sm">
-                          {t}
-                        </span>
-                      ))}
                       {tier.count > 1 && (
                         <span className="badge badge-sm text-muted">
-                          +{tier.count - 1} more {tier.title.split(' ')[0]} sources
+                          +{tier.count - 1} more
                         </span>
                       )}
                     </div>
@@ -251,7 +243,7 @@ export default function VersionPickerModal({ group, onClose, onSelectCandidate }
                   <div className="tier-card-bottom">
                     <button className="btn btn-tier-play">
                       <Play size={16} fill="#FFFFFF" />
-                      <span>Watch in {tier.title.split(' ')[0]}</span>
+                      <span>Play</span>
                     </button>
                   </div>
                 </div>
@@ -310,13 +302,12 @@ export default function VersionPickerModal({ group, onClose, onSelectCandidate }
                       </div>
                       <div className="candidate-info">
                         <h4 className="candidate-title">{cand.title}</h4>
-                        {detailsText && <p className="candidate-details-text">{detailsText}</p>}
                       </div>
                     </div>
 
                     <div className="candidate-right">
                       <button className="btn btn-primary btn-sm candidate-play-btn">
-                        <Play size={14} fill="#FFFFFF" /> Stream
+                        <Play size={14} fill="#FFFFFF" /> Play
                       </button>
                     </div>
                   </div>

@@ -8,7 +8,7 @@ import {
   getWatchlistApi,
   saveWatchlistApi,
   deleteWatchlistApi,
-  syncGuestDataApi,
+  migrateLocalLibraryApi,
 } from '../services/api'
 
 const LEGACY_STORAGE_KEYS = {
@@ -132,14 +132,10 @@ function saveLocal(key, value) {
 }
 
 export function WatchHistoryProvider({ children }) {
-  const { user, session } = useAuth()
+  const { user } = useAuth()
   const currentUserId = user?.id || null
+  const profileKey = currentUserId || 'local'
   const keys = useMemo(() => getStorageKeys(currentUserId), [currentUserId])
-
-  // Clean up legacy unscoped keys on mount
-  useEffect(() => {
-    cleanupLegacyStorage()
-  }, [])
 
   const [watchHistory, setWatchHistory] = useState(() => loadLocal(getStorageKeys(user?.id).HISTORY, []))
   const [watchlist, setWatchlist] = useState(() => loadLocal(getStorageKeys(user?.id).WATCHLIST, []))
@@ -154,7 +150,7 @@ export function WatchHistoryProvider({ children }) {
     }
   }, [currentUserId, keys])
 
-  // Save to the active user's scoped localStorage whenever local state changes
+  // Save to the active user's scoped localStorage cache whenever local state changes
   useEffect(() => {
     saveLocal(keys.HISTORY, watchHistory)
   }, [watchHistory, keys.HISTORY])
@@ -163,88 +159,73 @@ export function WatchHistoryProvider({ children }) {
     saveLocal(keys.WATCHLIST, watchlist)
   }, [watchlist, keys.WATCHLIST])
 
-  // Sync with cloud on user sign in or token change
+  // One-time migration of existing localStorage history/watchlist into local SQLite,
+  // then load authoritative records from the local Rust SQLite service.
   useEffect(() => {
-    const token = session?.access_token
-    const userId = user?.id
-    if (!token || !userId) {
-      return
-    }
-
     let isMounted = true
 
-    const syncWithCloud = async () => {
+    const syncWithLocalSqlite = async () => {
       try {
-        const guestKeys = getStorageKeys(null)
-        const guestHist = loadLocal(guestKeys.HISTORY, [])
-        const guestWatch = loadLocal(guestKeys.WATCHLIST, [])
+        const migratedFlagKey = `cineforge_sqlite_migrated_v1_${profileKey}`
+        const alreadyMigrated = localStorage.getItem(migratedFlagKey) === 'true'
 
-        // If genuine guest activity exists on this device, migrate to user account and clear guest storage
-        if (guestHist.length > 0 || guestWatch.length > 0) {
-          await syncGuestDataApi(token, guestHist, guestWatch)
-          saveLocal(guestKeys.HISTORY, [])
-          saveLocal(guestKeys.WATCHLIST, [])
+        if (!alreadyMigrated) {
+          const guestKeys = getStorageKeys(null)
+          const profileHist = loadLocal(keys.HISTORY, [])
+          const profileWatch = loadLocal(keys.WATCHLIST, [])
+          const guestHist = currentUserId ? loadLocal(guestKeys.HISTORY, []) : []
+          const guestWatch = currentUserId ? loadLocal(guestKeys.WATCHLIST, []) : []
+          const legacyHist = loadLocal(LEGACY_STORAGE_KEYS.HISTORY, [])
+          const legacyWatch = loadLocal(LEGACY_STORAGE_KEYS.WATCHLIST, [])
+
+          const combinedHist = sanitizeHistoryItems([
+            ...profileHist,
+            ...guestHist,
+            ...legacyHist,
+          ])
+          const combinedWatch = [...profileWatch, ...guestWatch, ...legacyWatch]
+
+          const migResult = await migrateLocalLibraryApi(profileKey, combinedHist, combinedWatch)
+          if (migResult !== null) {
+            localStorage.setItem(migratedFlagKey, 'true')
+            if (currentUserId) {
+              saveLocal(guestKeys.HISTORY, [])
+              saveLocal(guestKeys.WATCHLIST, [])
+            }
+            cleanupLegacyStorage()
+          }
+        } else {
+          cleanupLegacyStorage()
         }
 
-        // Fetch user's cloud records
-        const [cloudHist, cloudWatch] = await Promise.all([
-          getWatchHistoryApi(token),
-          getWatchlistApi(token),
+        const [sqliteHist, sqliteWatch] = await Promise.all([
+          getWatchHistoryApi(profileKey),
+          getWatchlistApi(profileKey),
         ])
 
         if (!isMounted) return
 
-        // Update watch history if cloud query returned an array
-        if (Array.isArray(cloudHist)) {
-          const sanitizedCloud = sanitizeHistoryItems(cloudHist)
-          const localUserHist = loadLocal(getStorageKeys(userId).HISTORY, [])
-          const map = new Map()
-          sanitizedCloud.forEach((item) => {
-            if (item?.title) map.set(item.title.toLowerCase(), item)
-          })
-          localUserHist.forEach((item) => {
-            if (item?.title) {
-              const k = item.title.toLowerCase()
-              if (!map.has(k)) {
-                map.set(k, item)
-              }
-            }
-          })
-          const mergedHist = Array.from(map.values())
-          setWatchHistory(mergedHist)
-          saveLocal(getStorageKeys(userId).HISTORY, mergedHist)
+        if (Array.isArray(sqliteHist)) {
+          const sanitized = sanitizeHistoryItems(sqliteHist)
+          setWatchHistory(sanitized)
+          saveLocal(keys.HISTORY, sanitized)
         }
 
-        // Update watchlist if cloud query returned an array
-        if (Array.isArray(cloudWatch)) {
-          const localUserWatch = loadLocal(getStorageKeys(userId).WATCHLIST, [])
-          const map = new Map()
-          cloudWatch.forEach((item) => {
-            if (item?.title) map.set(item.title.toLowerCase(), item)
-          })
-          localUserWatch.forEach((item) => {
-            if (item?.title) {
-              const k = item.title.toLowerCase()
-              if (!map.has(k)) {
-                map.set(k, item)
-              }
-            }
-          })
-          const mergedWatch = Array.from(map.values())
-          setWatchlist(mergedWatch)
-          saveLocal(getStorageKeys(userId).WATCHLIST, mergedWatch)
+        if (Array.isArray(sqliteWatch)) {
+          setWatchlist(sqliteWatch)
+          saveLocal(keys.WATCHLIST, sqliteWatch)
         }
       } catch (err) {
-        console.warn('Watch history cloud sync failed:', err)
+        console.warn('Local SQLite library sync failed:', err)
       }
     }
 
-    syncWithCloud()
+    syncWithLocalSqlite()
 
     return () => {
       isMounted = false
     }
-  }, [user?.id, session?.access_token])
+  }, [profileKey, currentUserId, keys.HISTORY, keys.WATCHLIST])
 
   // Record / Upsert Playback Progress
   const updateProgress = (item) => {
@@ -281,13 +262,10 @@ export function WatchHistoryProvider({ children }) {
       return [updatedRecord, ...filtered]
     })
 
-    // Cloud persistence if user is logged in
-    const token = session?.access_token
-    if (token) {
-      saveWatchProgressApi(token, updatedRecord).catch((e) =>
-        console.warn('Failed to save progress to cloud:', e)
-      )
-    }
+    // Persist to local SQLite database
+    saveWatchProgressApi(profileKey, updatedRecord).catch((e) =>
+      console.warn('Failed to save progress to local SQLite:', e)
+    )
   }
 
   // Remove single title from Watch History
@@ -295,24 +273,18 @@ export function WatchHistoryProvider({ children }) {
     if (!title) return
     setWatchHistory((prev) => prev.filter((p) => p.title.toLowerCase() !== title.toLowerCase()))
 
-    const token = session?.access_token
-    if (token) {
-      deleteWatchHistoryApi(token, title).catch((e) =>
-        console.warn('Failed to delete history on cloud:', e)
-      )
-    }
+    deleteWatchHistoryApi(profileKey, title).catch((e) =>
+      console.warn('Failed to delete history from local SQLite:', e)
+    )
   }
 
   // Clear entire history
   const clearHistory = () => {
     setWatchHistory([])
     saveLocal(keys.HISTORY, [])
-    const token = session?.access_token
-    if (token) {
-      clearWatchHistoryApi(token).catch((e) =>
-        console.warn('Failed to clear history on cloud:', e)
-      )
-    }
+    clearWatchHistoryApi(profileKey).catch((e) =>
+      console.warn('Failed to clear history in local SQLite:', e)
+    )
   }
 
   // Check if title is in watchlist
@@ -327,16 +299,13 @@ export function WatchHistoryProvider({ children }) {
 
     const title = movie.title
     const exists = isInWatchlist(title)
-    const token = session?.access_token
 
     if (exists) {
       // Remove
       setWatchlist((prev) => prev.filter((item) => item.title.toLowerCase() !== title.toLowerCase()))
-      if (token) {
-        deleteWatchlistApi(token, title).catch((e) =>
-          console.warn('Failed to delete from watchlist on cloud:', e)
-        )
-      }
+      deleteWatchlistApi(profileKey, title).catch((e) =>
+        console.warn('Failed to delete from local SQLite watchlist:', e)
+      )
     } else {
       // Add
       const newEntry = {
@@ -351,23 +320,18 @@ export function WatchHistoryProvider({ children }) {
         created_at: new Date().toISOString(),
       }
       setWatchlist((prev) => [newEntry, ...prev])
-      if (token) {
-        saveWatchlistApi(token, newEntry).catch((e) =>
-          console.warn('Failed to add to watchlist on cloud:', e)
-        )
-      }
+      saveWatchlistApi(profileKey, newEntry).catch((e) =>
+        console.warn('Failed to add to local SQLite watchlist:', e)
+      )
     }
   }
 
   const removeFromWatchlist = (title) => {
     if (!title) return
     setWatchlist((prev) => prev.filter((item) => item.title.toLowerCase() !== title.toLowerCase()))
-    const token = session?.access_token
-    if (token) {
-      deleteWatchlistApi(token, title).catch((e) =>
-        console.warn('Failed to delete from watchlist on cloud:', e)
-      )
-    }
+    deleteWatchlistApi(profileKey, title).catch((e) =>
+      console.warn('Failed to delete from local SQLite watchlist:', e)
+    )
   }
 
   // Filter for Continue Watching Rail:

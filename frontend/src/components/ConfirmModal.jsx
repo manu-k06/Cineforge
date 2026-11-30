@@ -236,7 +236,7 @@ export default function ConfirmModal({
               e.currentTarget.style.backgroundColor = isDanger ? '#dc2626' : '#e84335'
             }}
           >
-            {isLoading && <Loader2 size={15} className="spin" />}
+            {isLoading && <Loader2 size={15} className="animate-spin" />}
             {confirmText}
           </button>
         </div>

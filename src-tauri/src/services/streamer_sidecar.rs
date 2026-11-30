@@ -1,4 +1,5 @@
 use std::collections::hash_map::DefaultHasher;
+use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -8,6 +9,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{oneshot, Mutex, RwLock};
 
 use crate::models::delivery::StreamerStatus;
+use crate::services::storage;
 
 fn token_fingerprint(token: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -15,17 +17,195 @@ fn token_fingerprint(token: &str) -> u64 {
     hasher.finish()
 }
 
-fn spawn_log_drain<R: tokio::io::AsyncRead + Unpin + Send + 'static>(reader: R, label: &'static str) {
+fn is_sensitive_log_line(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    lower.contains("bot_token")
+        || lower.contains("token=")
+        || lower.contains("api_hash")
+        || lower.contains("user_session")
+}
+
+fn spawn_log_drain<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
+    reader: R,
+    label: &'static str,
+    recent_lines: Arc<std::sync::Mutex<VecDeque<String>>>,
+) {
     tokio::spawn(async move {
         let mut lines = BufReader::new(reader).lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            let lower = line.to_lowercase();
-            if lower.contains("bot_token") || lower.contains("token=") {
+            if is_sensitive_log_line(&line) {
                 continue;
+            }
+            if let Ok(mut buf) = recent_lines.lock() {
+                if buf.len() >= 20 {
+                    buf.pop_front();
+                }
+                buf.push_back(format!("[{label}] {line}"));
             }
             log::debug!("[fsb:{label}] {line}");
         }
     });
+}
+
+fn remove_plaintext_session_files(workdir: &Path) {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let p = workdir.join(format!("fsb.session{suffix}"));
+        if p.exists() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+fn persist_session_if_present(workdir: &Path, token_fp: Option<u64>) {
+    let Some(fp) = token_fp else {
+        return;
+    };
+    let session_path = workdir.join("fsb.session");
+    if let Ok(bytes) = std::fs::read(&session_path) {
+        if !bytes.is_empty() {
+            if let Err(err) = storage::save_encrypted_streamer_session(fp, &bytes) {
+                log::warn!("Failed to encrypt and save streamer session: {err}");
+            }
+        }
+    }
+}
+
+fn restore_session_if_matching(workdir: &Path, token_fp: Option<u64>) -> bool {
+    remove_plaintext_session_files(workdir);
+    let Some(fp) = token_fp else {
+        return false;
+    };
+    match storage::load_encrypted_streamer_session(fp) {
+        Ok(Some(bytes)) => {
+            if let Err(err) = std::fs::write(workdir.join("fsb.session"), bytes) {
+                log::warn!("Failed to restore streamer session to workdir: {err}");
+                false
+            } else {
+                log::info!("Restored encrypted Go streamer session for current account.");
+                true
+            }
+        }
+        Ok(None) => false,
+        Err(err) => {
+            log::warn!("Could not decrypt saved streamer session (starting fresh): {err}");
+            false
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct StreamerPidRecord {
+    pid: u32,
+    port: u16,
+    exe_path: String,
+    workdir: String,
+}
+
+fn get_pid_file_path() -> PathBuf {
+    storage::get_storage_dir().join("fsb.pid")
+}
+
+fn write_pid_record(pid: u32, port: u16, exe_path: &Path, workdir: &Path) {
+    let dir = storage::get_storage_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let record = StreamerPidRecord {
+        pid,
+        port,
+        exe_path: exe_path.to_string_lossy().to_string(),
+        workdir: workdir.to_string_lossy().to_string(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&record) {
+        let _ = std::fs::write(get_pid_file_path(), bytes);
+    }
+}
+
+fn remove_pid_record() {
+    let path = get_pid_file_path();
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Verifies that an observed OS process matches Cineforge's recorded PID metadata
+/// (exact executable path and Cineforge's `--port` + loopback `--host` arguments).
+/// Never matches based on process name alone.
+fn matches_cineforge_process(
+    record: &StreamerPidRecord,
+    expected_exe: &Path,
+    actual_exe: &str,
+    actual_cmdline: &str,
+) -> bool {
+    let norm = |s: &str| s.trim().trim_start_matches(r"\\?\").to_ascii_lowercase();
+    let expected = norm(&expected_exe.to_string_lossy());
+    let recorded = norm(&record.exe_path);
+    let actual = norm(actual_exe);
+    if actual.is_empty() || actual != expected || actual != recorded {
+        return false;
+    }
+
+    let port_flag = format!("--port {}", record.port);
+    let host_flag = format!("http://127.0.0.1:{}", record.port);
+    actual_cmdline.contains(&port_flag) && actual_cmdline.contains(&host_flag)
+}
+
+async fn cleanup_verified_leftover_process(expected_exe: &Path) {
+    let pid_path = get_pid_file_path();
+    let Ok(bytes) = std::fs::read(&pid_path) else {
+        return;
+    };
+    let Ok(record) = serde_json::from_slice::<StreamerPidRecord>(&bytes) else {
+        remove_pid_record();
+        return;
+    };
+
+    if record.pid == 0 {
+        remove_pid_record();
+        return;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = format!(
+            "$p = Get-CimInstance Win32_Process -Filter 'ProcessId={}' -ErrorAction SilentlyContinue; \
+             if ($p) {{ @{{ exe = $p.ExecutablePath; cmd = $p.CommandLine }} | ConvertTo-Json -Compress }}",
+            record.pid
+        );
+        if let Ok(output) = tokio::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .await
+        {
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !stdout.is_empty() {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&stdout) {
+                    let actual_exe = val.get("exe").and_then(|v| v.as_str()).unwrap_or("");
+                    let actual_cmd = val.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+                    if matches_cineforge_process(&record, expected_exe, actual_exe, actual_cmd) {
+                        log::warn!(
+                            "Terminating verified leftover Cineforge streamer process PID {} on port {}.",
+                            record.pid,
+                            record.port
+                        );
+                        let kill_script = format!("Stop-Process -Id {} -Force -ErrorAction SilentlyContinue", record.pid);
+                        let _ = tokio::process::Command::new("powershell")
+                            .args(["-NoProfile", "-NonInteractive", "-Command", &kill_script])
+                            .output()
+                            .await;
+                    } else {
+                        log::info!(
+                            "Recorded PID {} does not match Cineforge streamer executable/port; leaving process untouched.",
+                            record.pid
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    let _ = expected_exe;
+
+    remove_pid_record();
 }
 
 pub struct StreamerSidecarService {
@@ -208,32 +388,68 @@ impl StreamerSidecarService {
         let exe_path = Self::find_executable()?;
         let workdir = Self::find_workdir().unwrap_or_else(|_| PathBuf::from("."));
 
-        // Remove any stale session file so fsb.exe never reuses another bot's session
-        let stale_session = workdir.join("fsb.session");
-        if stale_session.exists() {
-            let _ = std::fs::remove_file(&stale_session);
+        // Terminate any verified leftover Cineforge streamer process before spawning a new one
+        cleanup_verified_leftover_process(&exe_path).await;
+
+        let (restored_from_cache, first_attempt) = self
+            .spawn_and_wait_once(&exe_path, &workdir, requested_token, requested_fp, true)
+            .await;
+
+        match first_attempt {
+            Ok(port) => Ok(port),
+            Err(first_err) if restored_from_cache => {
+                log::warn!(
+                    "Go streamer startup failed with saved session ({first_err}); clearing saved session and retrying once cleanly."
+                );
+                let _ = storage::delete_encrypted_streamer_session();
+                let (_, retry_attempt) = self
+                    .spawn_and_wait_once(&exe_path, &workdir, requested_token, requested_fp, false)
+                    .await;
+                retry_attempt
+            }
+            Err(first_err) => Err(first_err),
         }
+    }
+
+    async fn spawn_and_wait_once(
+        &self,
+        exe_path: &Path,
+        workdir: &Path,
+        requested_token: Option<&str>,
+        requested_fp: Option<u64>,
+        allow_cached_session: bool,
+    ) -> (bool, Result<u16, String>) {
+        let restored_from_cache = if allow_cached_session {
+            restore_session_if_matching(workdir, requested_fp)
+        } else {
+            remove_plaintext_session_files(workdir);
+            false
+        };
 
         // Allocate a free ephemeral port on 127.0.0.1
-        let port = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0")
-                .map_err(|e| format!("Failed to bind ephemeral port for streamer: {e}"))?;
-            let addr = listener.local_addr().map_err(|e| e.to_string())?;
-            addr.port()
+        let port = match std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr().map(|a| a.port()))
+        {
+            Ok(p) => p,
+            Err(e) => {
+                return (
+                    restored_from_cache,
+                    Err(format!("Failed to bind ephemeral port for streamer: {e}")),
+                );
+            }
         };
 
         let host = format!("http://127.0.0.1:{port}");
         log::info!("Starting Go streamer sidecar on {} (workdir: {:?})", host, workdir);
 
-        let mut cmd = tokio::process::Command::new(&exe_path);
+        let mut cmd = tokio::process::Command::new(exe_path);
         cmd.arg("run")
             .arg("--port")
             .arg(port.to_string())
             .arg("--host")
             .arg(&host)
             .env("LOG_CHANNEL", "0")
-            .env("USE_SESSION_FILE", "false")
-            .current_dir(&workdir)
+            .current_dir(workdir)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -256,25 +472,30 @@ impl StreamerSidecarService {
             cmd.env("BOT_TOKEN", token);
         }
 
-        let mut child = cmd.spawn().map_err(|e| {
-            let err_msg = format!("Failed to spawn Go streamer sidecar (fsb.exe): {e}");
-            log::error!("{err_msg}");
-            err_msg
-        })?;
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let err_msg = format!("Failed to spawn Go streamer sidecar (fsb.exe): {e}");
+                log::error!("{err_msg}");
+                return (restored_from_cache, Err(err_msg));
+            }
+        };
 
+        let recent_logs = Arc::new(std::sync::Mutex::new(VecDeque::new()));
         if let Some(stdout) = child.stdout.take() {
-            spawn_log_drain(stdout, "stdout");
+            spawn_log_drain(stdout, "stdout", Arc::clone(&recent_logs));
         }
         if let Some(stderr) = child.stderr.take() {
-            spawn_log_drain(stderr, "stderr");
+            spawn_log_drain(stderr, "stderr", Arc::clone(&recent_logs));
         }
 
         let pid = child.id().unwrap_or(0);
+        write_pid_record(pid, port, exe_path, workdir);
         log::info!("Go streamer sidecar process spawned with PID {}", pid);
 
         // Wait for health check confirmation
         let poll_start = std::time::Instant::now();
-        let timeout_limit = Duration::from_secs(12);
+        let timeout_limit = Duration::from_secs(30);
         let mut ready = false;
 
         while poll_start.elapsed() < timeout_limit {
@@ -282,14 +503,21 @@ impl StreamerSidecarService {
 
             // Check if process exited prematurely
             if let Ok(Some(status)) = child.try_wait() {
+                remove_pid_record();
+                remove_plaintext_session_files(workdir);
                 let err_msg =
                     format!("Go streamer sidecar exited unexpectedly with status: {status:?}");
                 log::error!("{err_msg}");
+                if let Ok(buf) = recent_logs.lock() {
+                    if !buf.is_empty() {
+                        log::warn!("Recent Go streamer output before exit: {}", buf.iter().cloned().collect::<Vec<_>>().join(" | "));
+                    }
+                }
                 *self.status.write().await = StreamerStatus::Exited {
                     code: status.code(),
                 };
                 *self.active_token_fp.write().await = None;
-                return Err(err_msg);
+                return (restored_from_cache, Err(err_msg));
             }
 
             if self.check_health(port).await {
@@ -301,16 +529,30 @@ impl StreamerSidecarService {
         if !ready {
             let _ = child.kill().await;
             let _ = child.wait().await;
+            remove_pid_record();
+            remove_plaintext_session_files(workdir);
             let err_msg = format!(
-                "Go streamer sidecar failed to become ready on port {port} within 12 seconds."
+                "Go streamer sidecar failed to become ready on port {port} within 30 seconds."
             );
             log::error!("{err_msg}");
+            if let Ok(buf) = recent_logs.lock() {
+                if !buf.is_empty() {
+                    log::warn!("Recent Go streamer output before timeout: {}", buf.iter().cloned().collect::<Vec<_>>().join(" | "));
+                }
+            }
             *self.status.write().await = StreamerStatus::Failed {
                 error: err_msg.clone(),
             };
             *self.active_token_fp.write().await = None;
-            return Err(err_msg);
+            return (restored_from_cache, Err(err_msg));
         }
+
+        persist_session_if_present(workdir, requested_fp);
+        log::info!(
+            "Go streamer sidecar became ready in {}ms on {}",
+            poll_start.elapsed().as_millis(),
+            host
+        );
 
         *self.port.write().await = Some(port);
         *self.active_token_fp.write().await = requested_fp;
@@ -334,9 +576,11 @@ impl StreamerSidecarService {
                 _ = stop_rx => {
                     let _ = child.kill().await;
                     let _ = child.wait().await;
+                    remove_pid_record();
                     log::info!("Go streamer sidecar process stopped.");
                 }
                 exit_res = child.wait() => {
+                    remove_pid_record();
                     if let Ok(exit_status) = exit_res {
                         log::warn!("Go streamer sidecar process exited: {:?}", exit_status);
                         *status_arc.write().await = StreamerStatus::Exited {
@@ -354,7 +598,7 @@ impl StreamerSidecarService {
             "Go streamer sidecar successfully initialized and listening on {}",
             host
         );
-        Ok(port)
+        (restored_from_cache, Ok(port))
     }
 
     /// Checks whether the streamer HTTP service is responsive on the given port.
@@ -367,6 +611,7 @@ impl StreamerSidecarService {
     }
 
     async fn stop_locked(&self) -> Result<(), String> {
+        let active_fp = *self.active_token_fp.read().await;
         let handle = self.shutdown_handle.lock().await.take();
         if let Some((stop_tx, done_rx)) = handle {
             log::info!("Terminating Go streamer sidecar process...");
@@ -377,13 +622,12 @@ impl StreamerSidecarService {
         *self.status.write().await = StreamerStatus::Stopped;
         *self.port.write().await = None;
         *self.active_token_fp.write().await = None;
+        remove_pid_record();
 
-        // Clean up temporary runtime session files (fsb.session) so stale tokens are not persisted
+        // Persist the latest SQLite session encrypted with DPAPI, then remove plaintext files
         if let Ok(workdir) = Self::find_workdir() {
-            let session_path = workdir.join("fsb.session");
-            if session_path.exists() {
-                let _ = std::fs::remove_file(session_path);
-            }
+            persist_session_if_present(&workdir, active_fp);
+            remove_plaintext_session_files(&workdir);
         }
         Ok(())
     }
@@ -392,6 +636,30 @@ impl StreamerSidecarService {
     pub async fn stop(&self) -> Result<(), String> {
         let _guard = self.lifecycle_lock.lock().await;
         self.stop_locked().await
+    }
+
+    /// Stops the sidecar and permanently clears both plaintext and encrypted streamer session data.
+    /// Called on Telegram disconnect or account switch.
+    pub async fn clear_saved_session(&self) -> Result<(), String> {
+        let _guard = self.lifecycle_lock.lock().await;
+        let handle = self.shutdown_handle.lock().await.take();
+        if let Some((stop_tx, done_rx)) = handle {
+            let _ = stop_tx.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(3), done_rx).await;
+        }
+
+        *self.status.write().await = StreamerStatus::Stopped;
+        *self.port.write().await = None;
+        *self.active_token_fp.write().await = None;
+        remove_pid_record();
+
+        if let Ok(workdir) = Self::find_workdir() {
+            remove_plaintext_session_files(&workdir);
+        }
+        if let Err(err) = storage::delete_encrypted_streamer_session() {
+            log::warn!("Failed to delete encrypted streamer session: {err}");
+        }
+        Ok(())
     }
 
     /// Returns the current sidecar status.
@@ -409,6 +677,86 @@ impl StreamerSidecarService {
         let port = self.get_port().await?;
         Some(format!("http://127.0.0.1:{port}/stream/{message_id}?hash={hash}"))
     }
+}
+
+/// Spawns a non-blocking background task to provision the user's personal streamer bot
+/// and start the Go streamer sidecar as soon as Telegram is connected.
+/// If warmup fails, the app remains usable and playback will retry on demand.
+pub fn spawn_streamer_warmup(
+    auth: Arc<crate::services::telegram_auth::TelegramAuthService>,
+    provisioning: Arc<crate::services::bot_provisioning::BotProvisioningService>,
+    sidecar: Arc<StreamerSidecarService>,
+) {
+    let start_epoch = provisioning.current_epoch();
+    tokio::spawn(async move {
+        let status = match auth.get_status().await {
+            Ok(s) => s,
+            Err(err) => {
+                log::warn!("Background streamer warmup skipped (auth status error): {err}");
+                return;
+            }
+        };
+
+        if !status.connected || provisioning.current_epoch() != start_epoch {
+            return;
+        }
+
+        let Some(user) = status.user else {
+            return;
+        };
+
+        let mtproto_client = match auth.backend().as_ref() {
+            crate::services::telegram_auth::TelegramBackendKind::Mtproto(m) => {
+                m.get_client().await.ok()
+            }
+            crate::services::telegram_auth::TelegramBackendKind::Mock(_) => None,
+        };
+
+        if let Err(err) = provisioning
+            .ensure_bot_provisioned(&user, mtproto_client.as_ref())
+            .await
+        {
+            log::warn!(
+                "Background streamer warmup: personal bot provisioning failed (will retry on playback): {err}"
+            );
+            return;
+        }
+
+        if provisioning.current_epoch() != start_epoch {
+            log::info!("Background streamer warmup aborted: Telegram session changed or disconnected.");
+            return;
+        }
+
+        let Some(runtime_token) = provisioning
+            .get_runtime_token()
+            .await
+            .filter(|t| !t.trim().is_empty())
+        else {
+            log::warn!("Background streamer warmup: personal bot token unavailable (will retry on playback).");
+            return;
+        };
+
+        if provisioning.current_epoch() != start_epoch {
+            log::info!("Background streamer warmup aborted before sidecar launch: Telegram session changed.");
+            return;
+        }
+
+        match sidecar.start_with_token(Some(runtime_token.as_str())).await {
+            Ok(port) => {
+                if provisioning.current_epoch() != start_epoch {
+                    log::info!("Background streamer warmup finished after disconnect; stopping sidecar.");
+                    let _ = sidecar.clear_saved_session().await;
+                } else {
+                    log::info!("Background streamer warmup ready on port {port}.");
+                }
+            }
+            Err(err) => {
+                log::warn!(
+                    "Background streamer warmup: Go streamer sidecar failed to start (will retry on playback): {err}"
+                );
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -501,5 +849,114 @@ mod tests {
 
         service.stop().await.expect("Stop should succeed");
         assert!(service.active_token_fp.read().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_warmup_and_clear_saved_session() {
+        let user = crate::models::telegram::TelegramUserInfo {
+            id: 424242,
+            first_name: "Warmup".to_string(),
+            last_name: None,
+            username: Some("warmup_user".to_string()),
+            phone: None,
+            is_premium: false,
+        };
+        let auth = Arc::new(crate::services::telegram_auth::TelegramAuthService::new_mock_connected(user));
+        let provisioning = Arc::new(crate::services::bot_provisioning::BotProvisioningService::new_mock(
+            777777,
+            "cf_warmup_bot",
+            "warmup_mock_token",
+        ));
+        let sidecar = Arc::new(StreamerSidecarService::new_mock(59200));
+
+        spawn_streamer_warmup(
+            Arc::clone(&auth),
+            Arc::clone(&provisioning),
+            Arc::clone(&sidecar),
+        );
+
+        // Wait briefly for the spawned warmup task to configure the mock sidecar token
+        for _ in 0..20 {
+            if *sidecar.active_token_fp.read().await == Some(token_fingerprint("warmup_mock_token")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            *sidecar.active_token_fp.read().await,
+            Some(token_fingerprint("warmup_mock_token"))
+        );
+
+        sidecar
+            .clear_saved_session()
+            .await
+            .expect("clear_saved_session should succeed");
+        assert_eq!(sidecar.get_status().await, StreamerStatus::Stopped);
+        assert!(sidecar.active_token_fp.read().await.is_none());
+    }
+
+    #[test]
+    fn test_matches_cineforge_process_verification() {
+        let exe = PathBuf::from(r"C:\Program Files\Cineforge\fsb.exe");
+        let record = StreamerPidRecord {
+            pid: 1234,
+            port: 55123,
+            exe_path: exe.to_string_lossy().to_string(),
+            workdir: r"C:\Users\test\AppData\Roaming\Cineforge".to_string(),
+        };
+
+        // Exact Cineforge executable + port + loopback host matches
+        assert!(matches_cineforge_process(
+            &record,
+            &exe,
+            r"C:\Program Files\Cineforge\fsb.exe",
+            r#""C:\Program Files\Cineforge\fsb.exe" run --port 55123 --host http://127.0.0.1:55123"#,
+        ));
+
+        // Same process name in another folder must NEVER match
+        assert!(!matches_cineforge_process(
+            &record,
+            &exe,
+            r"C:\OtherApp\fsb.exe",
+            r#""C:\OtherApp\fsb.exe" run --port 55123 --host http://127.0.0.1:55123"#,
+        ));
+
+        // Same executable on a different port must NEVER match
+        assert!(!matches_cineforge_process(
+            &record,
+            &exe,
+            r"C:\Program Files\Cineforge\fsb.exe",
+            r#""C:\Program Files\Cineforge\fsb.exe" run --port 9999 --host http://127.0.0.1:9999"#,
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_warmup_aborts_on_disconnect_epoch_bump() {
+        let user = crate::models::telegram::TelegramUserInfo {
+            id: 515151,
+            first_name: "Race".to_string(),
+            last_name: None,
+            username: Some("race_user".to_string()),
+            phone: None,
+            is_premium: false,
+        };
+        let auth = Arc::new(crate::services::telegram_auth::TelegramAuthService::new_mock_connected(user));
+        let provisioning = Arc::new(crate::services::bot_provisioning::BotProvisioningService::new_mock(
+            666666,
+            "cf_race_bot",
+            "race_mock_token",
+        ));
+        let sidecar = Arc::new(StreamerSidecarService::new_mock(59201));
+
+        spawn_streamer_warmup(
+            Arc::clone(&auth),
+            Arc::clone(&provisioning),
+            Arc::clone(&sidecar),
+        );
+        // Simulate immediate disconnect before warmup completes
+        provisioning.clear_runtime_tokens().await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        assert!(sidecar.active_token_fp.read().await.is_none());
     }
 }

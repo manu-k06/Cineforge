@@ -188,10 +188,10 @@ export default function HeroBanner({ onQuickPlay }) {
       <section className="hero-fallback-shell" aria-label="Featured cinema unavailable">
         <div className="home-hero-fallback">
           <div className="hero-fallback-content">
-            <span className="eyebrow">Featured Spotlight</span>
-            <h2>Trending Highlights Offline</h2>
+            <span className="eyebrow">Featured</span>
+            <h2>Featured movies couldn&apos;t be loaded</h2>
             <p>
-              {errorMessage || 'Unable to load spotlight cinema. Check your connection or search for titles directly below.'}
+              {errorMessage || 'Check your internet connection and try again.'}
             </p>
           </div>
           <div className="hero-fallback-actions">

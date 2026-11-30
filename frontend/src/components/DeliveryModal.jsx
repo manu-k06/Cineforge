@@ -1,17 +1,23 @@
 import React, { useEffect, useState, useMemo } from 'react'
-import { Loader2, AlertTriangle, Sparkles, Lightbulb, Play, Film, CheckCircle2 } from 'lucide-react'
+import { Loader2, AlertTriangle, Lightbulb } from 'lucide-react'
 import { getMovieTriviaList } from '../utils/movieTrivia'
+import { parseMovieMetadata } from '../utils/helpers'
 
-export default function DeliveryModal({ candidate, movieGroup, error, onClose, onRetry }) {
+export default function DeliveryModal({ candidate, movieGroup, error, onClose, onTryAnother }) {
   const [elapsedTime, setElapsedTime] = useState(0)
   const [triviaIndex, setTriviaIndex] = useState(0)
 
-  const movieTitle = candidate?.title || candidate?.display_text || movieGroup?.title || ''
+  const displayTitle =
+    movieGroup?.metadata?.title ||
+    movieGroup?.title ||
+    parseMovieMetadata(candidate?.title || '').cleanTitle ||
+    candidate?.title ||
+    'Movie'
   const movieOverview = movieGroup?.metadata?.overview || ''
 
   const triviaList = useMemo(() => {
-    return getMovieTriviaList(movieTitle, movieOverview)
-  }, [movieTitle, movieOverview])
+    return getMovieTriviaList(displayTitle, movieOverview)
+  }, [displayTitle, movieOverview])
 
   // Timer
   useEffect(() => {
@@ -40,23 +46,15 @@ export default function DeliveryModal({ candidate, movieGroup, error, onClose, o
           <div className="delivery-ring-glow">
             <Loader2 size={36} className="animate-spin text-ember" />
           </div>
-          <h3 className="delivery-modal-title">Preparing Cinema Stream</h3>
+          <h3 className="delivery-modal-title">Preparing Playback</h3>
           <p className="delivery-modal-subtitle">
-            Allocating stream bandwidth and syncing multi-channel audio tracks...
+            Getting your video ready to play...
           </p>
         </div>
 
-        {/* Candidate Info Card */}
+        {/* Selected Title Card */}
         <div className="delivery-movie-box">
-          <div className="delivery-badge-row">
-            <span className="badge badge-quality">{candidate.quality || '1080P'}</span>
-            {candidate.language && <span className="badge badge-lang">{candidate.language}</span>}
-            {candidate.size && <span className="badge badge-size">{candidate.size}</span>}
-          </div>
-          <h4 className="delivery-movie-title">{candidate.title}</h4>
-          <span className="delivery-movie-desc">
-            {candidate.display_text || 'High-definition stream node connecting...'}
-          </span>
+          <h4 className="delivery-movie-title">{displayTitle}</h4>
         </div>
 
         {/* Progress Bar */}
@@ -70,10 +68,10 @@ export default function DeliveryModal({ candidate, movieGroup, error, onClose, o
           <div className="delivery-status-row">
             <span className="delivery-status-label">
               {elapsedTime < 2
-                ? 'Resolving media block...'
+                ? 'Finding the file...'
                 : elapsedTime < 4
-                ? 'Mounting container stream...'
-                : 'Readying media player...'}
+                ? 'Preparing playback...'
+                : 'Starting the player...'}
             </span>
             <span className="delivery-timer-label">{elapsedTime}s</span>
           </div>
@@ -98,17 +96,19 @@ export default function DeliveryModal({ candidate, movieGroup, error, onClose, o
             <AlertTriangle size={20} className="text-danger" />
             <div className="delivery-error-content">
               <strong>Stream generation failed</strong>
-              <p>{error}</p>
+              <p>This stream isn&apos;t available right now. Try another stream.</p>
             </div>
             <div className="delivery-error-actions">
               <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>
                 Cancel
               </button>
-              {onRetry && (
-                <button type="button" className="btn btn-primary btn-sm" onClick={onRetry}>
-                  Retry
-                </button>
-              )}
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={onTryAnother || onClose}
+              >
+                Try another stream
+              </button>
             </div>
           </div>
         )}

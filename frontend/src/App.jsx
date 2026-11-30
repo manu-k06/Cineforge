@@ -30,6 +30,8 @@ export default function App() {
   const [isBackendOnline, setIsBackendOnline] = useState(true)
   const [initialProgressSeconds, setInitialProgressSeconds] = useState(0)
   const [isSearchModalOpen, setIsSearchModalOpen] = useState(false)
+  const [searchModalInitialQuery, setSearchModalInitialQuery] = useState('')
+  const [selectedTitleMatch, setSelectedTitleMatch] = useState(null)
 
   // Direct Stream Routing state (/stream/:slug)
   const [isResolvingStream, setIsResolvingStream] = useState(false)
@@ -110,46 +112,13 @@ export default function App() {
         return
       }
 
-      const data = await searchMovies(query, 1, true)
-      const candidates = data.candidates || []
-      if (!candidates || candidates.length === 0) {
-        throw new Error(`No available streams found for "${query}".`)
-      }
-
-      // Find best title group or candidate
-      let chosenGroup = null
-      let chosenCandidate = null
-
-      if (data.title_groups && Object.keys(data.title_groups).length > 0) {
-        const entries = Object.entries(data.title_groups)
-        const matched = entries.find(([t]) => {
-          const cleanT = t.toLowerCase()
-          const cleanQ = query.toLowerCase()
-          return cleanT.includes(cleanQ) || cleanQ.includes(cleanT)
-        })
-        const targetEntry = matched || entries[0]
-        chosenGroup = {
-          title: targetEntry[0],
-          candidates: targetEntry[1],
-        }
-        chosenCandidate = targetEntry[1][0]
-      } else {
-        const groups = fallbackGroupCandidates(candidates)
-        chosenGroup = groups[0] || { title: query, candidates }
-        chosenCandidate = chosenGroup.candidates[0] || candidates[0]
-      }
-
-      setActiveMovieGroup(chosenGroup)
-      setActiveCandidate(chosenCandidate)
-
-      // Select candidate and start delivery
-      await selectCandidate(chosenCandidate)
-      const result = await deliverCandidate(chosenCandidate)
-      if (!result.candidate_title) {
-        result.candidate_title = chosenCandidate.title
-      }
-      setActiveDelivery(result)
-      setCurrentView('watch')
+      // No valid watch-history entry: never silently stream an arbitrary first result.
+      // Route the user through title-first selection in SearchModal.
+      setIsResolvingStream(false)
+      resolvingSlugRef.current = null
+      setSearchModalInitialQuery(query)
+      setIsSearchModalOpen(true)
+      navigate('/', { replace: true })
     } catch (err) {
       console.error('Failed to resolve stream for slug:', err)
       setResolvingError(err.message || `Could not connect to stream for "${query}".`)
@@ -225,15 +194,8 @@ export default function App() {
               return {
                 title: m.title,
                 metadata: m,
-                candidates: [
-                  {
-                    title: m.title,
-                    display_text: `${m.title} (${m.year || '2025'}) - Stream Available`,
-                    quality: '1080P',
-                    container: 'mp4',
-                    language: 'Dual Audio',
-                  },
-                ],
+                isTmdbCatalogue: true,
+                candidates: [],
               }
             })
             setMetadataEnrichment(enrichment)
@@ -273,8 +235,8 @@ export default function App() {
     return Array.from(groups.values())
   }
 
-  // Search executor
-  const handleSearch = async (query, pageNum = 1, useAi = true) => {
+  // Search executor (called after user selects a TMDb title)
+  const handleSearch = async (query, pageNum = 1, titleMatch = selectedTitleMatch, useAi = true) => {
     if (!query.trim()) return
 
     // If on watch page, switch back to browse
@@ -301,18 +263,34 @@ export default function App() {
       setRawCandidates(candidates)
       setAiInterpretation(data.ai_interpretation || null)
       setIsCached(Boolean(data.is_cached))
-      setMetadataEnrichment(data.metadata_enrichment || {})
 
-      // Use backend title_groups if available, else fallback
-
-      if (data.title_groups && Object.keys(data.title_groups).length > 0) {
-        const groups = Object.entries(data.title_groups).map(([title, cands]) => ({
-          title,
-          candidates: cands,
-        }))
-        setGroupedCandidates(groups)
+      if (titleMatch) {
+        setMetadataEnrichment({
+          ...(data.metadata_enrichment || {}),
+          [titleMatch.title]: titleMatch,
+        })
+        if (candidates.length > 0) {
+          setGroupedCandidates([
+            {
+              title: titleMatch.title,
+              metadata: titleMatch,
+              candidates,
+            },
+          ])
+        } else {
+          setGroupedCandidates([])
+        }
       } else {
-        setGroupedCandidates(fallbackGroupCandidates(candidates))
+        setMetadataEnrichment(data.metadata_enrichment || {})
+        if (data.title_groups && Object.keys(data.title_groups).length > 0) {
+          const groups = Object.entries(data.title_groups).map(([title, cands]) => ({
+            title,
+            candidates: cands,
+          }))
+          setGroupedCandidates(groups)
+        } else {
+          setGroupedCandidates(fallbackGroupCandidates(candidates))
+        }
       }
 
       if (data.pagination) {
@@ -332,14 +310,39 @@ export default function App() {
     }
   }
 
+  // User selected a real TMDb title match -> now search Spoty Bot for that title
+  const handleSelectTmdbTitle = (titleMatch) => {
+    if (!titleMatch || !titleMatch.title) return
+    setSelectedTitleMatch(titleMatch)
+    setCurrentView('browse')
+    setActiveTab('home')
+    const spotyQuery = titleMatch.year
+      ? `${titleMatch.title} ${titleMatch.year}`
+      : titleMatch.title
+    handleSearch(spotyQuery, 1, titleMatch)
+  }
+
   // Handle movie selection from grid
   const handleSelectMovie = (group) => {
+    // If this card is a TMDb catalogue title (no real Spoty files yet), search Spoty first
+    if (group?.isTmdbCatalogue || !group?.candidates || group.candidates.length === 0) {
+      const meta = group?.metadata || group
+      if (meta?.title) {
+        handleSelectTmdbTitle(meta)
+      }
+      return
+    }
+
     setInitialProgressSeconds(0)
     setActiveMovieGroup(group)
-    if (group.candidates && group.candidates.length > 1) {
+    if (group.candidates.length > 1) {
       setSelectedGroup(group)
     } else {
-      const single = group.candidates ? group.candidates[0] : group
+      const single = group.candidates[0]
+      if (!single?.candidate_id && !single?.callback_data && !single?.start_payload) {
+        handleSelectTmdbTitle(group.metadata || { title: group.title })
+        return
+      }
       startDelivery(single, group)
     }
   }
@@ -506,14 +509,10 @@ export default function App() {
     }
   }
 
-  // Hero Quick Play
+  // Hero Quick Play -> open title-first selection prefilled with the featured title
   const handleHeroQuickPlay = (query) => {
-    const slug = titleToSlug(query)
-    if (slug) {
-      navigate(`/stream/${slug}`)
-    } else {
-      handleSearch(query, 1)
-    }
+    setSearchModalInitialQuery(query || '')
+    setIsSearchModalOpen(true)
   }
 
   // Back from Cinema Watch page
@@ -585,7 +584,7 @@ export default function App() {
               </div>
               <div className="stream-resolving-card">
                 <div className="stream-resolving-spinner">
-                  <Loader2 size={44} className="spin text-red" />
+                  <Loader2 size={44} className="animate-spin text-red" />
                 </div>
                 <h2>Streaming {resolvingQuery ? `"${resolvingQuery}"` : 'Movie'}</h2>
                 <p className="stream-resolving-subtitle">
@@ -659,20 +658,40 @@ export default function App() {
               {searchQuery && (
                 <div className="search-active-filter-bar">
                   <div className="search-active-info">
-                    <span className="search-active-label">SEARCH RESULTS</span>
-                    <h2 className="search-active-query">"{searchQuery}"</h2>
+                    <span className="search-active-label">
+                      {selectedTitleMatch
+                        ? `${selectedTitleMatch.media_type === 'tv' ? 'TV SERIES' : 'MOVIE'}${selectedTitleMatch.year ? ` · ${selectedTitleMatch.year}` : ''}`
+                        : 'SEARCH RESULTS'}
+                    </span>
+                    <h2 className="search-active-query">
+                      {selectedTitleMatch ? selectedTitleMatch.title : `"${searchQuery}"`}
+                    </h2>
                   </div>
-                  <button
-                    type="button"
-                    className="search-active-clear-btn"
-                    onClick={() => {
-                      setSearchQuery('')
-                      setRawCandidates([])
-                      setGroupedCandidates([])
-                    }}
-                  >
-                    ✕ Clear
-                  </button>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => {
+                        setSearchModalInitialQuery(selectedTitleMatch?.title || searchQuery)
+                        setIsSearchModalOpen(true)
+                      }}
+                    >
+                      Change Title
+                    </button>
+                    <button
+                      type="button"
+                      className="search-active-clear-btn"
+                      onClick={() => {
+                        setSearchQuery('')
+                        setSelectedTitleMatch(null)
+                        setSearchError(null)
+                        setRawCandidates([])
+                        setGroupedCandidates([])
+                      }}
+                    >
+                      ✕ Clear
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -796,12 +815,25 @@ export default function App() {
                   metadataEnrichment={metadataEnrichment}
                   isLoading={isSearching}
                   searchQuery={searchQuery}
+                  selectedTitleMatch={selectedTitleMatch}
+                  searchError={searchError}
                   page={page}
                   totalPages={totalPages}
                   hasNextPage={hasNextPage}
                   onPageChange={(newPage) => handleSearch(searchQuery, newPage)}
                   onSelectMovie={handleSelectMovie}
-                  onQuickSearch={(q) => handleSearch(q, 1)}
+                  onQuickSearch={(titleOrMovie) => {
+                    if (titleOrMovie && typeof titleOrMovie === 'object' && titleOrMovie.title) {
+                      handleSelectTmdbTitle(titleOrMovie)
+                    } else {
+                      setSearchModalInitialQuery(typeof titleOrMovie === 'string' ? titleOrMovie : '')
+                      setIsSearchModalOpen(true)
+                    }
+                  }}
+                  onChooseAnotherTitle={() => {
+                    setSearchModalInitialQuery(selectedTitleMatch?.title || searchQuery)
+                    setIsSearchModalOpen(true)
+                  }}
                 />
               )}
             </div>
@@ -846,16 +878,26 @@ export default function App() {
             setCandidateInDelivery(null)
             setDeliveryError(null)
           }}
-          onRetry={() => startDelivery(candidateInDelivery, activeMovieGroup)}
+          onTryAnother={() => {
+            const grp = activeMovieGroup
+            setCandidateInDelivery(null)
+            setDeliveryError(null)
+            if (grp?.candidates && grp.candidates.length > 1) {
+              setSelectedGroup(grp)
+            }
+          }}
         />
       )}
 
-      {/* Cineby-styled Search Library Modal */}
+      {/* Title-First Search Modal */}
       <SearchModal
         isOpen={isSearchModalOpen}
-        onClose={() => setIsSearchModalOpen(false)}
-        onSearch={(q) => handleSearch(q, 1)}
-        onSelectMovie={handleSelectMovie}
+        initialQuery={searchModalInitialQuery}
+        onClose={() => {
+          setIsSearchModalOpen(false)
+          setSearchModalInitialQuery('')
+        }}
+        onSelectTitle={handleSelectTmdbTitle}
       />
 
       {/* Supabase Authentication Modal */}

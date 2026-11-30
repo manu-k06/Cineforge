@@ -1,6 +1,6 @@
 /**
  * Cineforge API Client
- * Connects frontend to FastAPI Telegram bot delivery backend and CineAI service
+ * Connects frontend to the local Rust Axum desktop backend and Supabase.
  */
 import { supabase, isSupabaseConfigured } from './supabase.js'
 import { invoke, isTauri } from '@tauri-apps/api/core'
@@ -162,118 +162,55 @@ if (typeof window !== 'undefined' && window.fetch) {
 
 export async function searchMovies(query, page = 1, useAi = true) {
   await resolveApiBase()
-  if (API_BASE) {
-    try {
-      const url = `${API_BASE}/api/search?q=${encodeURIComponent(query)}&page=${page}&use_ai=${useAi}`
-      const response = await fetch(url)
-      if (response.ok) {
-        return await response.json()
-      }
-      if (isDesktopApp()) {
-        const errJson = await response.json().catch(() => ({}))
-        const errorMsg = errJson.detail || errJson.message || `Telegram search failed with status ${response.status}`
-        const error = new Error(errorMsg)
-        error.status = response.status
-        error.code = errJson.code
-        error.channel_requirement = errJson.channel_requirement
-        throw error
-      }
-    } catch (err) {
-      if (isDesktopApp()) {
-        throw err
-      }
-      // Fall through to direct TMDb discovery
-    }
+  if (!API_BASE) {
+    throw new Error('Telegram search is unavailable while the local Cineforge service is offline.')
   }
 
-  // Direct TMDb Search fallback (100% functional on standalone frontend / offline backend)
-  try {
-    const tmdbUrl = `${TMDB_BASE_URL}/search/multi?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(query)}&page=${page}`
-    const response = await fetch(tmdbUrl)
-    if (response.ok) {
-      const data = await response.json()
-      const today = new Date().toISOString().split('T')[0]
-      const rawResults = (data.results || [])
-        .filter(
-          (item) =>
-            (item.media_type === 'movie' || item.media_type === 'tv') &&
-            item.poster_path &&
-            (!item.release_date || item.release_date <= today)
-        )
-
-      const qLower = query.trim().toLowerCase()
-      rawResults.sort((a, b) => {
-        const aTitle = (a.title || a.name || '').trim().toLowerCase()
-        const bTitle = (b.title || b.name || '').trim().toLowerCase()
-        const aMatch = aTitle === qLower ? 5000 : aTitle.includes(qLower) ? 1000 : 0
-        const bMatch = bTitle === qLower ? 5000 : bTitle.includes(qLower) ? 1000 : 0
-        const aScore = aMatch + Math.min(a.vote_count || 0, 50000) * 1.5 + (a.popularity || 0) * 2
-        const bScore = bMatch + Math.min(b.vote_count || 0, 50000) * 1.5 + (b.popularity || 0) * 2
-        return bScore - aScore
-      })
-
-      const items = rawResults.map(mapTmdbMovie).filter(Boolean)
-
-      const title_groups = {}
-      const metadata_enrichment = {}
-      items.forEach((m) => {
-        const existing = metadata_enrichment[m.title]
-        if (!existing || (m.vote_count || 0) > (existing.vote_count || 0)) {
-          metadata_enrichment[m.title] = m
-          title_groups[m.title] = [
-            {
-              candidate_id: `cand-${m.tmdb_id}-1080p`,
-              title: m.title,
-              display_text: `${m.title} (${m.year || '2024'}) - 1080P Web-DL Multi-Audio`,
-              quality: '1080P',
-              container: 'mp4',
-              size: '2.4 GB',
-              language: 'Multi-Audio',
-              source_bot: 'Cineforge Stream Node',
-              source_message_id: m.tmdb_id,
-            },
-            {
-              candidate_id: `cand-${m.tmdb_id}-4k`,
-              title: m.title,
-              display_text: `${m.title} (${m.year || '2024'}) - 4K UHD HDR Atmos`,
-              quality: '4K UHD',
-              container: 'mkv',
-              size: '7.8 GB',
-              language: 'Multi-Audio',
-              source_bot: 'Cineforge Stream Node',
-              source_message_id: m.tmdb_id,
-            },
-            {
-              candidate_id: `cand-${m.tmdb_id}-720p`,
-              title: m.title,
-              display_text: `${m.title} (${m.year || '2024'}) - 720P Mobile Fast Stream`,
-              quality: '720P',
-              container: 'mp4',
-              size: '950 MB',
-              language: 'Multi-Audio',
-              source_bot: 'Cineforge Stream Node',
-              source_message_id: m.tmdb_id,
-            },
-          ]
-        }
-      })
-
-      return {
-        candidates: Object.values(title_groups).flatMap((cands) => cands),
-        title_groups,
-        metadata_enrichment,
-        pagination: {
-          total_pages: data.total_pages || 1,
-          has_next: page < (data.total_pages || 1),
-        },
-        is_cached: true,
-      }
-    }
-  } catch (err) {
-    console.error('Direct TMDb search fallback failed:', err)
+  const url = `${API_BASE}/api/search?q=${encodeURIComponent(query)}&page=${page}&use_ai=${useAi}`
+  const response = await fetch(url)
+  if (response.ok) {
+    return await response.json()
   }
 
-  throw new Error(`No titles found for "${query}"`)
+  const errJson = await response.json().catch(() => ({}))
+  const errorMsg = errJson.detail || errJson.message || `Telegram search failed with status ${response.status}`
+  const error = new Error(errorMsg)
+  error.status = response.status
+  error.code = errJson.code
+  error.channel_requirement = errJson.channel_requirement
+  throw error
+}
+
+export async function searchTmdbTitles(query, mediaType = 'all', page = 1) {
+  const trimmed = (query || '').trim()
+  if (!trimmed) {
+    return { query: '', results: [], page: 1, total_pages: 1 }
+  }
+  const normalizedType = mediaType === 'movie' || mediaType === 'tv' ? mediaType : 'all'
+  const cacheKey = `tmdb_title_search:${trimmed.toLowerCase()}:${normalizedType}:${page}`
+
+  return coalesceMetadataRequest(cacheKey, 5 * 60 * 1000, async () => {
+    await resolveApiBase()
+    if (!API_BASE) {
+      throw new Error('Local Cineforge service is unavailable. Please try again.')
+    }
+    const url = `${API_BASE}/api/metadata/search?q=${encodeURIComponent(trimmed)}&type=${encodeURIComponent(normalizedType)}&page=${page}`
+    const response = await fetch(url)
+    if (!response.ok) {
+      const errJson = await response.json().catch(() => ({}))
+      throw new Error(errJson.detail || `Title search failed (HTTP ${response.status})`)
+    }
+    const data = await response.json()
+    const results = (data.results || []).map((m) => ({
+      ...m,
+      poster_url: m.poster_url ? getOptimizedImageUrl(m.poster_url, 'w500') : null,
+      backdrop_url: m.backdrop_url ? getOptimizedImageUrl(m.backdrop_url, 'w1280') : null,
+    }))
+    return {
+      ...data,
+      results,
+    }
+  })
 }
 
 export async function getSearchSuggestions(query, limit = 6) {
@@ -288,48 +225,8 @@ export async function getSearchSuggestions(query, limit = 6) {
         if (data.suggestions && data.suggestions.length > 0) return data.suggestions
       }
     } catch {
-      // Fall through to direct TMDb
+      // Ignore
     }
-  }
-
-  // Direct TMDb Autocomplete Suggestions
-  try {
-    const tmdbUrl = `${TMDB_BASE_URL}/search/multi?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(query.trim())}`
-    const res = await fetch(tmdbUrl)
-    if (res.ok) {
-      const data = await res.json()
-      const today = new Date().toISOString().split('T')[0]
-      const rawResults = (data.results || []).filter(
-        (item) =>
-          (item.media_type === 'movie' || item.media_type === 'tv') &&
-          item.poster_path &&
-          (!item.release_date || item.release_date <= today)
-      )
-
-      const qLower = query.trim().toLowerCase()
-      rawResults.sort((a, b) => {
-        const aTitle = (a.title || a.name || '').trim().toLowerCase()
-        const bTitle = (b.title || b.name || '').trim().toLowerCase()
-        const aMatch = aTitle === qLower ? 5000 : aTitle.includes(qLower) ? 1000 : 0
-        const bMatch = bTitle === qLower ? 5000 : bTitle.includes(qLower) ? 1000 : 0
-        const aScore = aMatch + Math.min(a.vote_count || 0, 50000) * 1.5 + (a.popularity || 0) * 2
-        const bScore = bMatch + Math.min(b.vote_count || 0, 50000) * 1.5 + (b.popularity || 0) * 2
-        return bScore - aScore
-      })
-
-      return rawResults.slice(0, limit).map((m) => ({
-        id: m.id,
-        title: m.title || m.name,
-        year: m.release_date ? m.release_date.split('-')[0] : (m.first_air_date ? m.first_air_date.split('-')[0] : ''),
-        rating: m.vote_average ? Number(m.vote_average).toFixed(1) : null,
-        poster_url: m.poster_path ? getOptimizedImageUrl(m.poster_path, 'w500') : null,
-        backdrop_url: m.backdrop_path ? getOptimizedImageUrl(m.backdrop_path, 'w1280') : null,
-        media_type: m.media_type === 'tv' ? 'TV Show' : 'Movie',
-        overview: m.overview || '',
-      }))
-    }
-  } catch (err) {
-    console.warn('Direct TMDb search suggestions failed:', err)
   }
   return []
 }
@@ -474,50 +371,6 @@ export async function getBackendHealth() {
   }
 }
 
-/**
- * CineAI Endpoints
- */
-export async function getAiStatus() {
-  try {
-    await resolveApiBase()
-    if (!API_BASE) return null
-    const response = await fetch(`${API_BASE}/api/ai/status`)
-    return response.ok ? await response.json() : null
-  } catch {
-    return null
-  }
-}
-
-export async function getAiRecommendations(prompt, count = 5) {
-  await resolveApiBase()
-  if (!API_BASE) throw new Error('Backend offline')
-  const response = await fetch(`${API_BASE}/api/ai/recommend`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ prompt, count }),
-  })
-  if (!response.ok) {
-    const err = await response.json().catch(() => ({}))
-    throw new Error(err.detail || 'Failed to fetch recommendations')
-  }
-  return await response.json()
-}
-
-export async function askAiCompanion(movieTitle, question) {
-  await resolveApiBase()
-  if (!API_BASE) throw new Error('Backend offline')
-  const response = await fetch(`${API_BASE}/api/ai/ask`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ movie_title: movieTitle, question }),
-  })
-  if (!response.ok) {
-    const err = await response.json().catch(() => ({}))
-    throw new Error(err.detail || 'Failed to ask CineAI companion')
-  }
-  return await response.json()
-}
-
 import { getOptimizedImageUrl, isOttReleased } from '../utils/helpers.js'
 
 const TMDB_API_KEY = import.meta?.env?.VITE_TMDB_API_KEY || ''
@@ -556,138 +409,174 @@ export async function getMetadataStatus() {
   return { status: TMDB_API_KEY ? 'direct_tmdb' : 'unconfigured', configured: Boolean(TMDB_API_KEY) }
 }
 
+const _metadataResponseCache = new Map()
+const _metadataInFlight = new Map()
+
+async function coalesceMetadataRequest(cacheKey, ttlMs, fetcher) {
+  const now = Date.now()
+  const cached = _metadataResponseCache.get(cacheKey)
+  if (cached && now - cached.timestamp < ttlMs) {
+    return cached.data
+  }
+  if (_metadataInFlight.has(cacheKey)) {
+    return _metadataInFlight.get(cacheKey)
+  }
+  const promise = (async () => {
+    try {
+      const data = await fetcher()
+      if (data && data.source !== 'fallback') {
+        _metadataResponseCache.set(cacheKey, { timestamp: Date.now(), data })
+      }
+      return data
+    } finally {
+      _metadataInFlight.delete(cacheKey)
+    }
+  })()
+  _metadataInFlight.set(cacheKey, promise)
+  return promise
+}
+
 export async function getMovieMetadata(title, year = null) {
-  await resolveApiBase()
-  if (API_BASE) {
-    try {
-      let url = `${API_BASE}/api/metadata/movie?title=${encodeURIComponent(title)}`
-      if (year) url += `&year=${year}`
-      const response = await fetch(url)
-      if (response.ok) {
-        const data = await response.json()
-        if (data.poster_url) data.poster_url = getOptimizedImageUrl(data.poster_url, 'w500')
-        if (data.backdrop_url) data.backdrop_url = getOptimizedImageUrl(data.backdrop_url, 'w1280')
-        return data
-      }
-    } catch {
-      // Fall through to direct TMDb
-    }
-  }
-
-  // Direct TMDb Search fallback
-  if (TMDB_API_KEY) {
-    try {
-      const tmdbUrl = `${TMDB_BASE_URL}/search/movie?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(title)}${year ? `&year=${year}` : ''}`
-      const res = await fetch(tmdbUrl)
-      if (res.ok) {
-        const data = await res.json()
-        if (data.results && data.results.length > 0) {
-          return mapTmdbMovie(data.results[0])
+  const key = `movie:${String(title || '').trim().toLowerCase()}:${year || ''}`
+  return coalesceMetadataRequest(key, 10 * 60 * 1000, async () => {
+    await resolveApiBase()
+    if (API_BASE) {
+      try {
+        let url = `${API_BASE}/api/metadata/movie?title=${encodeURIComponent(title)}`
+        if (year) url += `&year=${year}`
+        const response = await fetch(url)
+        if (response.ok) {
+          const data = await response.json()
+          if (data.poster_url) data.poster_url = getOptimizedImageUrl(data.poster_url, 'w500')
+          if (data.backdrop_url) data.backdrop_url = getOptimizedImageUrl(data.backdrop_url, 'w1280')
+          return data
         }
+      } catch {
+        // Fall through to direct TMDb
       }
-    } catch (err) {
-      console.warn(`Direct TMDb search failed for ${title}:`, err)
     }
-  }
 
-  throw new Error(`Failed to fetch metadata for ${title}`)
+    // Direct TMDb Search fallback
+    if (TMDB_API_KEY) {
+      try {
+        const tmdbUrl = `${TMDB_BASE_URL}/search/movie?api_key=${TMDB_API_KEY}&query=${encodeURIComponent(title)}${year ? `&year=${year}` : ''}`
+        const res = await fetch(tmdbUrl)
+        if (res.ok) {
+          const data = await res.json()
+          if (data.results && data.results.length > 0) {
+            return mapTmdbMovie(data.results[0])
+          }
+        }
+      } catch (err) {
+        console.warn(`Direct TMDb search failed for ${title}:`, err)
+      }
+    }
+
+    throw new Error(`Failed to fetch metadata for ${title}`)
+  })
 }
 
 export async function getTrendingMovies(timeWindow = 'week', page = 1) {
-  await resolveApiBase()
-  if (API_BASE) {
-    try {
-      const controller = new AbortController()
-      const timeoutId = setTimeout(() => controller.abort(), 6000)
-      const response = await fetch(`${API_BASE}/api/metadata/trending?time_window=${timeWindow}&page=${page}`, {
-        signal: controller.signal,
-      })
-      clearTimeout(timeoutId)
-      if (response.ok) {
-        const data = await response.json()
-        if (data?.results?.length) {
-          data.results = data.results
-            .map((m) => ({
-              ...m,
-              poster_url: m.poster_url ? getOptimizedImageUrl(m.poster_url, 'w500') : null,
-              backdrop_url: m.backdrop_url ? getOptimizedImageUrl(m.backdrop_url, 'w1280') : null,
-            }))
-            .filter((m) => isOttReleased(m))
-          return data
+  const key = `trending:${timeWindow}:${page}`
+  return coalesceMetadataRequest(key, 5 * 60 * 1000, async () => {
+    await resolveApiBase()
+    if (API_BASE) {
+      try {
+        const controller = new AbortController()
+        const timeoutId = setTimeout(() => controller.abort(), 6000)
+        const response = await fetch(`${API_BASE}/api/metadata/trending?time_window=${timeWindow}&page=${page}`, {
+          signal: controller.signal,
+        })
+        clearTimeout(timeoutId)
+        if (response.ok) {
+          const data = await response.json()
+          if (data?.results?.length) {
+            data.results = data.results
+              .map((m) => ({
+                ...m,
+                poster_url: m.poster_url ? getOptimizedImageUrl(m.poster_url, 'w500') : null,
+                backdrop_url: m.backdrop_url ? getOptimizedImageUrl(m.backdrop_url, 'w1280') : null,
+              }))
+              .filter((m) => isOttReleased(m))
+            return data
+          }
         }
+      } catch {
+        // Fall through to direct TMDb
       }
-    } catch {
-      // Fall through to direct TMDb
     }
-  }
 
-  // Direct TMDb Trending with confirmed Digital/OTT release types
-  if (!TMDB_API_KEY) {
-    throw new Error('TMDb is unconfigured and backend metadata service is unavailable.')
-  }
-  const todayIso = new Date().toISOString().split('T')[0]
-  const tmdbUrl = `${TMDB_BASE_URL}/discover/movie?api_key=${TMDB_API_KEY}&sort_by=popularity.desc&with_release_type=4|5|6&primary_release_date.lte=${todayIso}&vote_count.gte=50&page=${page}`
-  const res = await fetch(tmdbUrl)
-  if (!res.ok) throw new Error('Failed to fetch trending movies from TMDb')
-  const data = await res.json()
-  const validMovies = (data.results || []).filter(
-    (item) => item.poster_path && (item.title || item.name)
-  )
-  const filtered = validMovies.map(mapTmdbMovie).filter((m) => isOttReleased(m))
-  return {
-    results: filtered,
-    total_pages: data.total_pages || 1,
-  }
+    // Direct TMDb Trending with confirmed Digital/OTT release types
+    if (!TMDB_API_KEY) {
+      throw new Error('TMDb is unconfigured and backend metadata service is unavailable.')
+    }
+    const todayIso = new Date().toISOString().split('T')[0]
+    const tmdbUrl = `${TMDB_BASE_URL}/discover/movie?api_key=${TMDB_API_KEY}&sort_by=popularity.desc&with_release_type=4|5|6&primary_release_date.lte=${todayIso}&vote_count.gte=50&page=${page}`
+    const res = await fetch(tmdbUrl)
+    if (!res.ok) throw new Error('Failed to fetch trending movies from TMDb')
+    const data = await res.json()
+    const validMovies = (data.results || []).filter(
+      (item) => item.poster_path && (item.title || item.name)
+    )
+    const filtered = validMovies.map(mapTmdbMovie).filter((m) => isOttReleased(m))
+    return {
+      results: filtered,
+      total_pages: data.total_pages || 1,
+    }
+  })
 }
 
 export async function getPopularMovies(page = 1) {
-  await resolveApiBase()
-  if (API_BASE) {
-    try {
-      const controller = new AbortController()
-      const timeoutId = setTimeout(() => controller.abort(), 6000)
-      const response = await fetch(`${API_BASE}/api/metadata/popular?page=${page}`, { signal: controller.signal })
-      clearTimeout(timeoutId)
-      if (response.ok) {
-        const data = await response.json()
-        if (data?.results?.length) {
-          data.results = data.results
-            .map((m) => ({
-              ...m,
-              poster_url: m.poster_url ? getOptimizedImageUrl(m.poster_url, 'w500') : null,
-              backdrop_url: m.backdrop_url ? getOptimizedImageUrl(m.backdrop_url, 'w1280') : null,
-            }))
-            .filter((m) => isOttReleased(m))
-          return data
+  const key = `popular:${page}`
+  return coalesceMetadataRequest(key, 5 * 60 * 1000, async () => {
+    await resolveApiBase()
+    if (API_BASE) {
+      try {
+        const controller = new AbortController()
+        const timeoutId = setTimeout(() => controller.abort(), 6000)
+        const response = await fetch(`${API_BASE}/api/metadata/popular?page=${page}`, { signal: controller.signal })
+        clearTimeout(timeoutId)
+        if (response.ok) {
+          const data = await response.json()
+          if (data?.results?.length) {
+            data.results = data.results
+              .map((m) => ({
+                ...m,
+                poster_url: m.poster_url ? getOptimizedImageUrl(m.poster_url, 'w500') : null,
+                backdrop_url: m.backdrop_url ? getOptimizedImageUrl(m.backdrop_url, 'w1280') : null,
+              }))
+              .filter((m) => isOttReleased(m))
+            return data
+          }
         }
+      } catch {
+        // Fall through to direct TMDb
       }
-    } catch {
-      // Fall through to direct TMDb
     }
-  }
 
-  // Direct TMDb Popular with confirmed Digital/OTT release types
-  if (TMDB_API_KEY) {
-    try {
-      const todayIso = new Date().toISOString().split('T')[0]
-      const tmdbUrl = `${TMDB_BASE_URL}/discover/movie?api_key=${TMDB_API_KEY}&sort_by=popularity.desc&with_release_type=4|5|6&primary_release_date.lte=${todayIso}&vote_count.gte=80&page=${page}`
-      const res = await fetch(tmdbUrl)
-      if (res.ok) {
-        const data = await res.json()
-        const validMovies = (data.results || []).filter(
-          (item) => item.poster_path && (item.title || item.name)
-        )
-        const filtered = validMovies.map(mapTmdbMovie).filter((m) => isOttReleased(m))
-        return {
-          results: filtered,
-          total_pages: data.total_pages || 1,
+    // Direct TMDb Popular with confirmed Digital/OTT release types
+    if (TMDB_API_KEY) {
+      try {
+        const todayIso = new Date().toISOString().split('T')[0]
+        const tmdbUrl = `${TMDB_BASE_URL}/discover/movie?api_key=${TMDB_API_KEY}&sort_by=popularity.desc&with_release_type=4|5|6&primary_release_date.lte=${todayIso}&vote_count.gte=80&page=${page}`
+        const res = await fetch(tmdbUrl)
+        if (res.ok) {
+          const data = await res.json()
+          const validMovies = (data.results || []).filter(
+            (item) => item.poster_path && (item.title || item.name)
+          )
+          const filtered = validMovies.map(mapTmdbMovie).filter((m) => isOttReleased(m))
+          return {
+            results: filtered,
+            total_pages: data.total_pages || 1,
+          }
         }
+      } catch (e) {
+        console.warn('Direct TMDb popular failed, falling back to trending:', e)
       }
-    } catch (e) {
-      console.warn('Direct TMDb popular failed, falling back to trending:', e)
     }
-  }
-  return await getTrendingMovies('day', page)
+    return await getTrendingMovies('day', page)
+  })
 }
 
 export async function getTopRatedMovies(page = 1) {
@@ -837,36 +726,34 @@ export async function getSubtitleTracks(title = '', year = null, imdbId = null, 
 }
 
 /**
- * Watch History & Watchlist API Endpoints
+ * Watch History & Watchlist API (Local Rust SQLite Database)
  */
-export async function getWatchHistoryApi(token) {
-  if (!token) return []
-  await resolveApiBase()
-  if (!API_BASE) return []
+function buildProfileQuery(profileKey) {
+  return `profile=${encodeURIComponent(profileKey || 'local')}`
+}
+
+export async function getWatchHistoryApi(profileKey = 'local') {
+  const base = await resolveApiBase()
+  if (!base) return null
   try {
-    const res = await fetch(`${API_BASE}/api/history`, {
-      headers: { Authorization: `Bearer ${token}` },
-    })
-    if (!res.ok) return []
+    const res = await fetch(`${base}/api/history?${buildProfileQuery(profileKey)}`)
+    if (!res.ok) return null
     const data = await res.json()
-    return data.history || []
+    return Array.isArray(data.history) ? data.history : []
   } catch {
-    return []
+    return null
   }
 }
 
-export async function saveWatchProgressApi(token, payload) {
-  if (!token) return null
-  await resolveApiBase()
-  if (!API_BASE) return null
+export async function saveWatchProgressApi(profileKey = 'local', payload) {
+  if (!payload?.title) return null
+  const base = await resolveApiBase()
+  if (!base) return null
   try {
-    const res = await fetch(`${API_BASE}/api/history`, {
+    const res = await fetch(`${base}/api/history?${buildProfileQuery(profileKey)}`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify(payload),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...payload, profile: profileKey || 'local' }),
     })
     if (!res.ok) return null
     return await res.json()
@@ -875,14 +762,27 @@ export async function saveWatchProgressApi(token, payload) {
   }
 }
 
-export async function deleteWatchHistoryApi(token, title) {
-  if (!token) return false
-  await resolveApiBase()
-  if (!API_BASE) return false
+export async function deleteWatchHistoryApi(profileKey = 'local', title) {
+  if (!title) return false
+  const base = await resolveApiBase()
+  if (!base) return false
   try {
-    const res = await fetch(`${API_BASE}/api/history/${encodeURIComponent(title)}`, {
+    const res = await fetch(
+      `${base}/api/history/${encodeURIComponent(title)}?${buildProfileQuery(profileKey)}`,
+      { method: 'DELETE' }
+    )
+    return res.ok
+  } catch {
+    return false
+  }
+}
+
+export async function clearWatchHistoryApi(profileKey = 'local') {
+  const base = await resolveApiBase()
+  if (!base) return false
+  try {
+    const res = await fetch(`${base}/api/history?${buildProfileQuery(profileKey)}`, {
       method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}` },
     })
     return res.ok
   } catch {
@@ -890,49 +790,28 @@ export async function deleteWatchHistoryApi(token, title) {
   }
 }
 
-export async function clearWatchHistoryApi(token) {
-  if (!token) return false
-  await resolveApiBase()
-  if (!API_BASE) return false
+export async function getWatchlistApi(profileKey = 'local') {
+  const base = await resolveApiBase()
+  if (!base) return null
   try {
-    const res = await fetch(`${API_BASE}/api/history`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}` },
-    })
-    return res.ok
-  } catch {
-    return false
-  }
-}
-
-export async function getWatchlistApi(token) {
-  if (!token) return []
-  await resolveApiBase()
-  if (!API_BASE) return []
-  try {
-    const res = await fetch(`${API_BASE}/api/watchlist`, {
-      headers: { Authorization: `Bearer ${token}` },
-    })
-    if (!res.ok) return []
+    const res = await fetch(`${base}/api/watchlist?${buildProfileQuery(profileKey)}`)
+    if (!res.ok) return null
     const data = await res.json()
-    return data.watchlist || []
+    return Array.isArray(data.watchlist) ? data.watchlist : []
   } catch {
-    return []
+    return null
   }
 }
 
-export async function saveWatchlistApi(token, payload) {
-  if (!token) return null
-  await resolveApiBase()
-  if (!API_BASE) return null
+export async function saveWatchlistApi(profileKey = 'local', payload) {
+  if (!payload?.title) return null
+  const base = await resolveApiBase()
+  if (!base) return null
   try {
-    const res = await fetch(`${API_BASE}/api/watchlist`, {
+    const res = await fetch(`${base}/api/watchlist?${buildProfileQuery(profileKey)}`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify(payload),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...payload, profile: profileKey || 'local' }),
     })
     if (!res.ok) return null
     return await res.json()
@@ -941,33 +820,33 @@ export async function saveWatchlistApi(token, payload) {
   }
 }
 
-export async function deleteWatchlistApi(token, title) {
-  if (!token) return false
-  await resolveApiBase()
-  if (!API_BASE) return false
+export async function deleteWatchlistApi(profileKey = 'local', title) {
+  if (!title) return false
+  const base = await resolveApiBase()
+  if (!base) return false
   try {
-    const res = await fetch(`${API_BASE}/api/watchlist/${encodeURIComponent(title)}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}` },
-    })
+    const res = await fetch(
+      `${base}/api/watchlist/${encodeURIComponent(title)}?${buildProfileQuery(profileKey)}`,
+      { method: 'DELETE' }
+    )
     return res.ok
   } catch {
     return false
   }
 }
 
-export async function syncGuestDataApi(token, history, watchlist) {
-  if (!token) return null
-  await resolveApiBase()
-  if (!API_BASE) return null
+export async function migrateLocalLibraryApi(profileKey = 'local', history = [], watchlist = []) {
+  const base = await resolveApiBase()
+  if (!base) return null
   try {
-    const res = await fetch(`${API_BASE}/api/history/sync-guest`, {
+    const res = await fetch(`${base}/api/history/migrate?${buildProfileQuery(profileKey)}`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ history, watchlist }),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        profile: profileKey || 'local',
+        history: Array.isArray(history) ? history : [],
+        watchlist: Array.isArray(watchlist) ? watchlist : [],
+      }),
     })
     if (!res.ok) return null
     return await res.json()

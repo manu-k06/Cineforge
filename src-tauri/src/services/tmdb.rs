@@ -5,8 +5,16 @@ use tokio::sync::RwLock;
 use serde_json::Value;
 
 use crate::models::metadata::{
-    CastMember, MetadataStatusResponse, MovieMetadata, TrendingMoviesResponse,
+    CastMember, MetadataStatusResponse, MovieMetadata, TmdbTitleMatch, TmdbTitleSearchResponse,
+    TrendingMoviesResponse,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TmdbTitleSearchError {
+    NotConfigured,
+    RateLimited(u64),
+    Upstream(String),
+}
 use crate::services::sanitize::sanitize_movie_query;
 
 const TMDB_BASE_URL: &str = "https://api.themoviedb.org/3";
@@ -93,6 +101,7 @@ pub struct TmdbService {
     client: reqwest::Client,
     movie_cache: Arc<RwLock<HashMap<String, (u64, MovieMetadata)>>>,
     trending_cache: Arc<RwLock<HashMap<String, (u64, TrendingMoviesResponse)>>>,
+    movie_inflight: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
 }
 
 impl TmdbService {
@@ -121,6 +130,7 @@ impl TmdbService {
             client,
             movie_cache: Arc::new(RwLock::new(HashMap::new())),
             trending_cache: Arc::new(RwLock::new(HashMap::new())),
+            movie_inflight: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -256,6 +266,47 @@ impl TmdbService {
                 }
             }
         }
+
+        // 1b. Coalesce concurrent in-flight requests for the same title/year
+        let (notify, is_leader) = {
+            let mut inflight = self.movie_inflight.lock().await;
+            if let Some(existing) = inflight.get(&cache_key) {
+                (Arc::clone(existing), false)
+            } else {
+                let created = Arc::new(tokio::sync::Notify::new());
+                inflight.insert(cache_key.clone(), Arc::clone(&created));
+                (created, true)
+            }
+        };
+
+        if !is_leader {
+            notify.notified().await;
+            let cache = self.movie_cache.read().await;
+            if let Some((_, meta)) = cache.get(&cache_key) {
+                return meta.clone();
+            }
+        }
+
+        let result = self.fetch_and_cache_metadata(&clean_title, effective_year, &cache_key, now).await;
+
+        if is_leader {
+            let mut inflight = self.movie_inflight.lock().await;
+            inflight.remove(&cache_key);
+            notify.notify_waiters();
+        }
+
+        result
+    }
+
+    async fn fetch_and_cache_metadata(
+        &self,
+        clean_title: &str,
+        effective_year: Option<i32>,
+        cache_key: &str,
+        now: u64,
+    ) -> MovieMetadata {
+        let clean_title = clean_title.to_string();
+        let cache_key = cache_key.to_string();
 
         // 2. Fallback if not configured
         if !self.is_configured() {
@@ -700,5 +751,352 @@ impl TmdbService {
         ];
         let cache_key = format!("discover_released:{}:{}", language, page);
         self.fetch_movie_list("/discover/movie", params, &cache_key, 25).await
+    }
+
+    async fn fetch_upstream_json_checked(
+        &self,
+        endpoint: &str,
+        query_params: Vec<(&str, String)>,
+    ) -> Result<Value, TmdbTitleSearchError> {
+        if !self.is_configured() {
+            return Err(TmdbTitleSearchError::NotConfigured);
+        }
+
+        let mut last_err: Option<TmdbTitleSearchError> = None;
+
+        // 1. Try Supabase Edge Function proxy if configured
+        if let Some(ref proxy_url) = self.config.proxy_url {
+            if let Ok(mut url) = reqwest::Url::parse(proxy_url) {
+                url.query_pairs_mut().append_pair("endpoint", endpoint);
+                for (k, v) in &query_params {
+                    url.query_pairs_mut().append_pair(k, v);
+                }
+
+                let mut req_builder = self.client.get(url).header("Accept", "application/json");
+                if let Some(ref anon_key) = self.config.supabase_anon_key {
+                    req_builder = req_builder
+                        .header("apikey", anon_key)
+                        .header("Authorization", format!("Bearer {}", anon_key));
+                }
+
+                match req_builder.send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(json) = resp.json::<Value>().await {
+                            return Ok(json);
+                        }
+                        last_err = Some(TmdbTitleSearchError::Upstream(
+                            "Received an invalid response from TMDb proxy.".to_string(),
+                        ));
+                    }
+                    Ok(resp) if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                        let retry_after = resp
+                            .headers()
+                            .get("retry-after")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .unwrap_or(5);
+                        last_err = Some(TmdbTitleSearchError::RateLimited(retry_after));
+                    }
+                    Ok(resp) => {
+                        last_err = Some(TmdbTitleSearchError::Upstream(format!(
+                            "TMDb proxy returned HTTP {}.",
+                            resp.status()
+                        )));
+                    }
+                    Err(e) => {
+                        last_err = Some(TmdbTitleSearchError::Upstream(format!(
+                            "Could not reach TMDb proxy: {e}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        // 2. Direct TMDb call if configured
+        if let Some(ref key) = self.config.direct_tmdb_key {
+            let full_url = format!("{}{}", TMDB_BASE_URL, endpoint);
+            if let Ok(url) = reqwest::Url::parse(&full_url) {
+                let mut req = self.client.get(url).header("Accept", "application/json");
+                let mut direct_params = query_params;
+
+                if key.starts_with("eyJ") {
+                    req = req.header("Authorization", format!("Bearer {}", key));
+                } else {
+                    direct_params.push(("api_key", key.clone()));
+                }
+
+                if let Some(build_req) = req.try_clone() {
+                    if let Ok(built) = build_req.build() {
+                        let mut final_url = built.url().clone();
+                        for (k, v) in direct_params {
+                            final_url.query_pairs_mut().append_pair(k, &v);
+                        }
+                        match self
+                            .client
+                            .get(final_url)
+                            .header("Accept", "application/json")
+                            .send()
+                            .await
+                        {
+                            Ok(resp) if resp.status().is_success() => {
+                                return resp.json::<Value>().await.map_err(|e| {
+                                    TmdbTitleSearchError::Upstream(format!(
+                                        "Failed to parse TMDb response: {e}"
+                                    ))
+                                });
+                            }
+                            Ok(resp) if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                                let retry_after = resp
+                                    .headers()
+                                    .get("retry-after")
+                                    .and_then(|v| v.to_str().ok())
+                                    .and_then(|s| s.parse::<u64>().ok())
+                                    .unwrap_or(5);
+                                return Err(TmdbTitleSearchError::RateLimited(retry_after));
+                            }
+                            Ok(resp) => {
+                                return Err(TmdbTitleSearchError::Upstream(format!(
+                                    "TMDb returned HTTP {}.",
+                                    resp.status()
+                                )));
+                            }
+                            Err(e) => {
+                                return Err(TmdbTitleSearchError::Upstream(format!(
+                                    "Could not reach TMDb: {e}"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or(TmdbTitleSearchError::NotConfigured))
+    }
+
+    pub fn parse_title_matches(
+        query: &str,
+        data: &Value,
+        forced_media_type: Option<&str>,
+    ) -> Vec<TmdbTitleMatch> {
+        let q_lower = query.trim().to_lowercase();
+        let raw_results = data
+            .get("results")
+            .and_then(|r| r.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let mut matches: Vec<(f64, TmdbTitleMatch)> = Vec::new();
+        for item in raw_results {
+            let mtype = forced_media_type
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    item.get("media_type")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_else(|| "movie".to_string());
+
+            if mtype != "movie" && mtype != "tv" {
+                continue;
+            }
+
+            let Some(tmdb_id) = item.get("id").and_then(|v| v.as_i64()) else {
+                continue;
+            };
+            let title = item
+                .get("title")
+                .or_else(|| item.get("name"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("")
+                .to_string();
+            if title.is_empty() {
+                continue;
+            }
+
+            let original_title = item
+                .get("original_title")
+                .or_else(|| item.get("original_name"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+
+            let release_date = item
+                .get("release_date")
+                .or_else(|| item.get("first_air_date"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+
+            let year = release_date
+                .as_deref()
+                .filter(|d| d.len() >= 4)
+                .map(|d| d[..4].to_string());
+
+            let poster_url = format_image_url(
+                item.get("poster_path").and_then(|v| v.as_str()),
+                "w500",
+            );
+            let backdrop_url = format_image_url(
+                item.get("backdrop_path").and_then(|v| v.as_str()),
+                "w1280",
+            );
+            let overview = item
+                .get("overview")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+
+            let vote_count = item.get("vote_count").and_then(|v| v.as_i64());
+            let rating = item
+                .get("vote_average")
+                .and_then(|v| v.as_f64())
+                .filter(|&r| r > 0.0)
+                .map(|r| (r * 10.0).round() / 10.0);
+
+            let popularity = item.get("popularity").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let t_lower = title.to_lowercase();
+            let match_bonus = if t_lower == q_lower {
+                5000.0
+            } else if t_lower.starts_with(&q_lower) {
+                2500.0
+            } else if t_lower.contains(&q_lower) {
+                1000.0
+            } else {
+                0.0
+            };
+            let vote_bonus = (vote_count.unwrap_or(0).min(50000) as f64) * 0.1;
+            let score = match_bonus + vote_bonus + popularity;
+
+            matches.push((
+                score,
+                TmdbTitleMatch {
+                    tmdb_id,
+                    title,
+                    original_title,
+                    media_type: mtype,
+                    year,
+                    release_date,
+                    poster_url,
+                    backdrop_url,
+                    overview,
+                    rating,
+                    vote_count,
+                },
+            ));
+        }
+
+        matches.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        matches.into_iter().map(|(_, m)| m).collect()
+    }
+
+    pub async fn search_titles(
+        &self,
+        query: &str,
+        media_type: Option<&str>,
+        page: i64,
+    ) -> Result<TmdbTitleSearchResponse, TmdbTitleSearchError> {
+        let trimmed = query.trim();
+        let (endpoint, forced_type) = match media_type.map(|s| s.trim().to_lowercase()).as_deref() {
+            Some("movie") => ("/search/movie", Some("movie")),
+            Some("tv") => ("/search/tv", Some("tv")),
+            _ => ("/search/multi", None),
+        };
+
+        let params = vec![
+            ("query", trimmed.to_string()),
+            ("include_adult", "false".to_string()),
+            ("page", page.to_string()),
+        ];
+
+        let data = self.fetch_upstream_json_checked(endpoint, params).await?;
+        let total_pages = data.get("total_pages").and_then(|v| v.as_i64()).unwrap_or(1);
+        let results = Self::parse_title_matches(trimmed, &data, forced_type);
+
+        Ok(TmdbTitleSearchResponse {
+            query: trimmed.to_string(),
+            results,
+            page,
+            total_pages,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_search_titles_requires_configuration() {
+        let tmdb = TmdbService::new(TmdbConfig {
+            proxy_url: None,
+            supabase_anon_key: None,
+            direct_tmdb_key: None,
+        });
+        let err = tmdb.search_titles("Dune", None, 1).await.unwrap_err();
+        assert_eq!(err, TmdbTitleSearchError::NotConfigured);
+    }
+
+    #[test]
+    fn test_parse_title_matches_keeps_distinct_movies_and_tv_and_drops_people() {
+        let payload = serde_json::json!({
+            "results": [
+                {
+                    "id": 438631,
+                    "media_type": "movie",
+                    "title": "Dune",
+                    "release_date": "2021-09-15",
+                    "poster_path": "/d5NXSklXo0qyIYkgV94XAgMIckC.jpg",
+                    "vote_average": 7.78,
+                    "vote_count": 12000,
+                    "popularity": 95.0
+                },
+                {
+                    "id": 841,
+                    "media_type": "movie",
+                    "title": "Dune",
+                    "release_date": "1984-12-14",
+                    "poster_path": "/lyP3eKiu1512.jpg",
+                    "vote_average": 6.2,
+                    "vote_count": 3000,
+                    "popularity": 30.0
+                },
+                {
+                    "id": 693134,
+                    "media_type": "movie",
+                    "title": "Dune: Part Two",
+                    "release_date": "2024-02-27",
+                    "poster_path": "/1pdfLvkbY9ohJlCjQH2CZjjYVvJ.jpg",
+                    "vote_average": 8.2,
+                    "vote_count": 5500,
+                    "popularity": 120.0
+                },
+                {
+                    "id": 90228,
+                    "media_type": "tv",
+                    "name": "Dune: Prophecy",
+                    "first_air_date": "2024-11-17",
+                    "poster_path": "/prophecy.jpg",
+                    "vote_average": 7.3,
+                    "vote_count": 400,
+                    "popularity": 80.0
+                },
+                {
+                    "id": 999,
+                    "media_type": "person",
+                    "name": "Frank Herbert"
+                }
+            ]
+        });
+
+        let parsed = TmdbService::parse_title_matches("Dune", &payload, None);
+        assert_eq!(parsed.len(), 4);
+        assert!(parsed.iter().any(|m| m.tmdb_id == 841 && m.year.as_deref() == Some("1984") && m.media_type == "movie"));
+        assert!(parsed.iter().any(|m| m.tmdb_id == 438631 && m.year.as_deref() == Some("2021") && m.media_type == "movie"));
+        assert!(parsed.iter().any(|m| m.tmdb_id == 693134 && m.title == "Dune: Part Two" && m.media_type == "movie"));
+        assert!(parsed.iter().any(|m| m.tmdb_id == 90228 && m.title == "Dune: Prophecy" && m.media_type == "tv" && m.year.as_deref() == Some("2024")));
     }
 }

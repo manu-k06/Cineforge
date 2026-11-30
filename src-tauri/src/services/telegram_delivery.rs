@@ -796,6 +796,12 @@ impl TelegramDeliveryService {
         let download_url = format!("http://127.0.0.1:{axum_port}/api/stream/{message_id}?hash={hash}&d=true");
 
         let elapsed = start_time.elapsed().as_secs_f64();
+        log::info!(
+            "[timing] Delivery returned local stream /api/stream/{} at {}ms (container={})",
+            message_id,
+            start_time.elapsed().as_millis(),
+            container
+        );
 
         Ok(CandidateDeliveryResponse {
             success: true,
@@ -833,53 +839,13 @@ impl TelegramDeliveryService {
 
         let bot_username = request.source_bot.clone().unwrap_or_else(|| "Spoty_xbot".to_string());
 
-        // Retrieve current user info to provision or retrieve personal streamer bot
-        let me = client.get_me().await.map_err(|e| TelegramDeliveryError::General(format!("Failed to retrieve user info: {e}")))?;
-        let user_info = TelegramUserInfo {
-            id: me.id().bare_id().unwrap_or(0),
-            first_name: me.first_name().unwrap_or("User").to_string(),
-            last_name: me.last_name().map(|s| s.to_string()),
-            username: me.username().map(|s| s.to_string()),
-            phone: me.phone().map(|s| s.to_string()),
-            is_premium: false,
-        };
-
-        // Ensure personal bot exists and retrieve token
-        let personal_bot = self.provisioning_service
-            .ensure_bot_provisioned(&user_info, Some(&client))
-            .await
-            .map_err(|e| TelegramDeliveryError::General(format!("Failed to provision personal streamer bot: {e}")))?;
-
-        let streamer_username = personal_bot.bot_username;
-
-        // Ensure personal bot token is available and active in Go streamer sidecar before forwarding media
-        let runtime_token = self
-            .provisioning_service
-            .get_runtime_token()
-            .await
-            .filter(|t| !t.trim().is_empty())
-            .ok_or_else(|| {
-                TelegramDeliveryError::General(
-                    "Personal streamer bot token is unavailable. Please reconnect Telegram or re-provision your streamer bot."
-                        .to_string(),
-                )
-            })?;
-        let _ = self
-            .sidecar_service
-            .start_with_token(Some(runtime_token.as_str()))
-            .await
-            .map_err(|e| {
-                TelegramDeliveryError::General(format!("Failed to start local Go streamer sidecar: {e}"))
-            })?;
-
         log::info!(
-            "Initiating candidate delivery for candidate_id '{}' via search bot @{}, streaming via personal bot @{}",
+            "Initiating candidate delivery for candidate_id '{}' via search bot @{}",
             request.candidate_id,
-            bot_username,
-            streamer_username
+            bot_username
         );
 
-        // 1. Resolve search bot peer
+        // 1. Resolve search bot peer immediately (do not block on streamer startup or personal bot setup)
         let resolved_bot = client
             .invoke(&grammers_tl_types::functions::contacts::ResolveUsername {
                 username: bot_username.clone(),
@@ -1057,6 +1023,60 @@ impl TelegramDeliveryService {
         let file_name = captured.file_name;
         let mime_type = captured.mime_type;
         let file_size = captured.file_size;
+        log::info!(
+            "[timing] Spoty returned selected file at {}ms (msg_id={}, mime={}, size={})",
+            start_time.elapsed().as_millis(),
+            doc_msg_id,
+            mime_type,
+            file_size
+        );
+
+        // 3. Now that Spoty Bot returned the media, ensure personal bot + Go streamer sidecar are ready
+        let me = client
+            .get_me()
+            .await
+            .map_err(|e| TelegramDeliveryError::General(format!("Failed to retrieve user info: {e}")))?;
+        let user_info = TelegramUserInfo {
+            id: me.id().bare_id().unwrap_or(0),
+            first_name: me.first_name().unwrap_or("User").to_string(),
+            last_name: me.last_name().map(|s| s.to_string()),
+            username: me.username().map(|s| s.to_string()),
+            phone: me.phone().map(|s| s.to_string()),
+            is_premium: false,
+        };
+
+        let personal_bot = self
+            .provisioning_service
+            .ensure_bot_provisioned(&user_info, Some(&client))
+            .await
+            .map_err(|e| TelegramDeliveryError::General(format!("Failed to provision personal streamer bot: {e}")))?;
+
+        let streamer_username = personal_bot.bot_username;
+
+        let runtime_token = self
+            .provisioning_service
+            .get_runtime_token()
+            .await
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| {
+                TelegramDeliveryError::General(
+                    "Personal streamer bot token is unavailable. Please reconnect Telegram or re-provision your streamer bot."
+                        .to_string(),
+                )
+            })?;
+        let _ = self
+            .sidecar_service
+            .start_with_token(Some(runtime_token.as_str()))
+            .await
+            .map_err(|e| {
+                TelegramDeliveryError::General(format!("Failed to start local Go streamer sidecar: {e}"))
+            })?;
+
+        log::info!(
+            "[timing] Personal bot @{} and Go streamer ready at {}ms",
+            streamer_username,
+            start_time.elapsed().as_millis()
+        );
 
         // 4. Resolve streamer bot peer
         let resolved_streamer = client
@@ -1150,6 +1170,11 @@ impl TelegramDeliveryService {
         client.invoke(&fwd_req).await.map_err(|e| {
             TelegramDeliveryError::General(format!("Failed to forward document to streamer bot: {e}"))
         })?;
+        log::info!(
+            "[timing] Forwarded file to personal streamer bot @{} at {}ms",
+            streamer_username,
+            start_time.elapsed().as_millis()
+        );
 
         // 6. Poll streamer bot for the newly generated stream link
         let streamer_poll_start = Instant::now();
@@ -1212,6 +1237,15 @@ impl TelegramDeliveryService {
             }
         };
 
+        // Re-confirm the Go streamer sidecar is still healthy right before handing the URL to playback
+        let _ = self
+            .sidecar_service
+            .start_with_token(Some(runtime_token.as_str()))
+            .await
+            .map_err(|e| {
+                TelegramDeliveryError::General(format!("Local Go streamer sidecar is not ready for playback: {e}"))
+            })?;
+
         let is_mp4 = mime_type.contains("mp4") || file_name.to_lowercase().ends_with(".mp4");
         let container = if is_mp4 { "mp4".to_string() } else { "mkv".to_string() };
         let browser_playable = is_mp4;
@@ -1222,6 +1256,12 @@ impl TelegramDeliveryService {
         let download_url = format!("http://127.0.0.1:{axum_port}/api/stream/{channel_msg_id}?hash={hash}&d=true");
 
         let elapsed = start_time.elapsed().as_secs_f64();
+        log::info!(
+            "[timing] Delivery returned local stream /api/stream/{} at {}ms (container={})",
+            channel_msg_id,
+            start_time.elapsed().as_millis(),
+            container
+        );
 
         Ok(CandidateDeliveryResponse {
             success: true,

@@ -7,16 +7,13 @@ use std::path::PathBuf;
 /// 1. Current working directory `.env`
 /// 2. Installed application directory (`<exe_dir>/.env`)
 /// 3. `%APPDATA%\Cineforge\.env` (user configuration directory)
-/// 4. `backend/.env` and `../backend/.env` (development/migration)
-/// 5. `frontend/.env` and `../frontend/.env` (development)
+/// 4. `frontend/.env` and `../frontend/.env` (development)
 pub fn load_env_files() {
     let _ = dotenvy::dotenv();
 
     let mut candidate_paths = vec![
         PathBuf::from(".env"),
         crate::services::storage::get_storage_dir().join(".env"),
-        PathBuf::from("backend/.env"),
-        PathBuf::from("../backend/.env"),
         PathBuf::from("frontend/.env"),
         PathBuf::from("../frontend/.env"),
     ];

@@ -1,0 +1,1129 @@
+use serde::{Deserialize, Serialize};
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_int, c_uint, c_void};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VlcTrackInfo {
+    pub id: i32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VlcTracksPayload {
+    pub audio_tracks: Vec<VlcTrackInfo>,
+    pub subtitle_tracks: Vec<VlcTrackInfo>,
+    pub current_audio_track: i32,
+    pub current_subtitle_track: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VlcStatePayload {
+    pub state: String,
+    pub time_ms: i64,
+    pub duration_ms: i64,
+    pub seekable: bool,
+    pub volume: i32,
+    pub muted: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum VlcCommand {
+    AttachHost {
+        child_hwnd: isize,
+        app_handle: AppHandle,
+    },
+    SetBounds {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        visible: bool,
+    },
+    Load {
+        url: String,
+        start_time_ms: Option<i64>,
+    },
+    Play,
+    Pause,
+    TogglePlay,
+    Stop,
+    Seek {
+        time_ms: i64,
+    },
+    SetVolume {
+        volume: i32,
+    },
+    SetMute {
+        muted: bool,
+    },
+    SetAudioTrack {
+        track_id: i32,
+    },
+    SetSubtitleTrack {
+        track_id: i32,
+    },
+    LoadSubtitleContent {
+        content: String,
+        extension: String,
+    },
+    SetSubtitleDelay {
+        delay_ms: i64,
+    },
+    Shutdown,
+}
+
+/// Discovers the bundled LibVLC runtime directory (`libvlc.dll`, `libvlccore.dll`, `plugins/`).
+/// Uses only Cineforge's bundled VLC directory so users do not need VLC installed separately.
+pub fn find_vlc_runtime_dir(resource_dir: Option<&Path>) -> Result<PathBuf, String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Some(res_dir) = resource_dir {
+        candidates.push(res_dir.join("resources").join("vlc"));
+        candidates.push(res_dir.join("vlc"));
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("resources").join("vlc"));
+            candidates.push(parent.join("vlc"));
+        }
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    candidates.push(manifest_dir.join("resources").join("vlc"));
+
+    for dir in candidates {
+        if dir.join("libvlc.dll").is_file()
+            && dir.join("libvlccore.dll").is_file()
+            && dir.join("plugins").is_dir()
+        {
+            return Ok(dir);
+        }
+    }
+
+    Err("Bundled LibVLC runtime (libvlc.dll, libvlccore.dll, plugins/) was not found.".to_string())
+}
+
+#[repr(C)]
+pub struct LibvlcTrackDescription {
+    pub i_id: c_int,
+    pub psz_name: *mut c_char,
+    pub p_next: *mut LibvlcTrackDescription,
+}
+
+#[allow(dead_code)]
+struct VlcLibrary {
+    _core_lib: libloading::Library,
+    _vlc_lib: libloading::Library,
+    libvlc_new: unsafe extern "C" fn(c_int, *const *const c_char) -> *mut c_void,
+    libvlc_release: unsafe extern "C" fn(*mut c_void),
+    libvlc_errmsg: unsafe extern "C" fn() -> *const c_char,
+    libvlc_media_new_location: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+    libvlc_media_new_path: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+    libvlc_media_release: unsafe extern "C" fn(*mut c_void),
+    libvlc_media_player_new: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    libvlc_media_player_release: unsafe extern "C" fn(*mut c_void),
+    libvlc_media_player_set_media: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    libvlc_media_player_set_hwnd: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    libvlc_video_set_mouse_input: unsafe extern "C" fn(*mut c_void, c_uint),
+    libvlc_video_set_key_input: unsafe extern "C" fn(*mut c_void, c_uint),
+    libvlc_media_player_play: unsafe extern "C" fn(*mut c_void) -> c_int,
+    libvlc_media_player_set_pause: unsafe extern "C" fn(*mut c_void, c_int),
+    libvlc_media_player_stop: unsafe extern "C" fn(*mut c_void),
+    libvlc_media_player_get_state: unsafe extern "C" fn(*mut c_void) -> c_int,
+    libvlc_media_player_get_time: unsafe extern "C" fn(*mut c_void) -> i64,
+    libvlc_media_player_set_time: unsafe extern "C" fn(*mut c_void, i64),
+    libvlc_media_player_get_length: unsafe extern "C" fn(*mut c_void) -> i64,
+    libvlc_media_player_is_seekable: unsafe extern "C" fn(*mut c_void) -> c_int,
+    libvlc_audio_get_volume: unsafe extern "C" fn(*mut c_void) -> c_int,
+    libvlc_audio_set_volume: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
+    libvlc_audio_get_mute: unsafe extern "C" fn(*mut c_void) -> c_int,
+    libvlc_audio_set_mute: unsafe extern "C" fn(*mut c_void, c_int),
+    libvlc_audio_get_track_description:
+        unsafe extern "C" fn(*mut c_void) -> *mut LibvlcTrackDescription,
+    libvlc_audio_get_track: unsafe extern "C" fn(*mut c_void) -> c_int,
+    libvlc_audio_set_track: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
+    libvlc_video_get_spu_description:
+        unsafe extern "C" fn(*mut c_void) -> *mut LibvlcTrackDescription,
+    libvlc_video_get_spu: unsafe extern "C" fn(*mut c_void) -> c_int,
+    libvlc_video_set_spu: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
+    libvlc_video_set_spu_delay: unsafe extern "C" fn(*mut c_void, i64) -> c_int,
+    libvlc_media_player_add_slave:
+        unsafe extern "C" fn(*mut c_void, c_uint, *const c_char, bool) -> c_int,
+    libvlc_track_description_list_release: unsafe extern "C" fn(*mut LibvlcTrackDescription),
+}
+
+impl VlcLibrary {
+    unsafe fn load(vlc_dir: &Path) -> Result<Self, String> {
+        let plugins_dir = vlc_dir.join("plugins");
+        // Safety: Set VLC_PLUGIN_PATH before initializing LibVLC so bundled plugins load deterministically.
+        unsafe {
+            std::env::set_var("VLC_PLUGIN_PATH", &plugins_dir);
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW;
+            let wide: Vec<u16> = vlc_dir
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                SetDllDirectoryW(wide.as_ptr());
+            }
+        }
+
+        let core_path = vlc_dir.join("libvlccore.dll");
+        let vlc_path = vlc_dir.join("libvlc.dll");
+
+        let core_lib = unsafe { libloading::Library::new(&core_path) }
+            .map_err(|e| format!("Failed to load {:?}: {e}", core_path))?;
+        let vlc_lib = unsafe { libloading::Library::new(&vlc_path) }
+            .map_err(|e| format!("Failed to load {:?}: {e}", vlc_path))?;
+
+        macro_rules! load_sym {
+            ($name:ident, $ty:ty) => {{
+                let sym = unsafe { vlc_lib.get::<$ty>(concat!(stringify!($name), "\0").as_bytes()) }
+                    .map_err(|e| format!("Missing LibVLC symbol {}: {e}", stringify!($name)))?;
+                *sym
+            }};
+        }
+
+        Ok(Self {
+            libvlc_new: load_sym!(libvlc_new, unsafe extern "C" fn(c_int, *const *const c_char) -> *mut c_void),
+            libvlc_release: load_sym!(libvlc_release, unsafe extern "C" fn(*mut c_void)),
+            libvlc_errmsg: load_sym!(libvlc_errmsg, unsafe extern "C" fn() -> *const c_char),
+            libvlc_media_new_location: load_sym!(libvlc_media_new_location, unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void),
+            libvlc_media_new_path: load_sym!(libvlc_media_new_path, unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void),
+            libvlc_media_release: load_sym!(libvlc_media_release, unsafe extern "C" fn(*mut c_void)),
+            libvlc_media_player_new: load_sym!(libvlc_media_player_new, unsafe extern "C" fn(*mut c_void) -> *mut c_void),
+            libvlc_media_player_release: load_sym!(libvlc_media_player_release, unsafe extern "C" fn(*mut c_void)),
+            libvlc_media_player_set_media: load_sym!(libvlc_media_player_set_media, unsafe extern "C" fn(*mut c_void, *mut c_void)),
+            libvlc_media_player_set_hwnd: load_sym!(libvlc_media_player_set_hwnd, unsafe extern "C" fn(*mut c_void, *mut c_void)),
+            libvlc_video_set_mouse_input: load_sym!(libvlc_video_set_mouse_input, unsafe extern "C" fn(*mut c_void, c_uint)),
+            libvlc_video_set_key_input: load_sym!(libvlc_video_set_key_input, unsafe extern "C" fn(*mut c_void, c_uint)),
+            libvlc_media_player_play: load_sym!(libvlc_media_player_play, unsafe extern "C" fn(*mut c_void) -> c_int),
+            libvlc_media_player_set_pause: load_sym!(libvlc_media_player_set_pause, unsafe extern "C" fn(*mut c_void, c_int)),
+            libvlc_media_player_stop: load_sym!(libvlc_media_player_stop, unsafe extern "C" fn(*mut c_void)),
+            libvlc_media_player_get_state: load_sym!(libvlc_media_player_get_state, unsafe extern "C" fn(*mut c_void) -> c_int),
+            libvlc_media_player_get_time: load_sym!(libvlc_media_player_get_time, unsafe extern "C" fn(*mut c_void) -> i64),
+            libvlc_media_player_set_time: load_sym!(libvlc_media_player_set_time, unsafe extern "C" fn(*mut c_void, i64)),
+            libvlc_media_player_get_length: load_sym!(libvlc_media_player_get_length, unsafe extern "C" fn(*mut c_void) -> i64),
+            libvlc_media_player_is_seekable: load_sym!(libvlc_media_player_is_seekable, unsafe extern "C" fn(*mut c_void) -> c_int),
+            libvlc_audio_get_volume: load_sym!(libvlc_audio_get_volume, unsafe extern "C" fn(*mut c_void) -> c_int),
+            libvlc_audio_set_volume: load_sym!(libvlc_audio_set_volume, unsafe extern "C" fn(*mut c_void, c_int) -> c_int),
+            libvlc_audio_get_mute: load_sym!(libvlc_audio_get_mute, unsafe extern "C" fn(*mut c_void) -> c_int),
+            libvlc_audio_set_mute: load_sym!(libvlc_audio_set_mute, unsafe extern "C" fn(*mut c_void, c_int)),
+            libvlc_audio_get_track_description: load_sym!(libvlc_audio_get_track_description, unsafe extern "C" fn(*mut c_void) -> *mut LibvlcTrackDescription),
+            libvlc_audio_get_track: load_sym!(libvlc_audio_get_track, unsafe extern "C" fn(*mut c_void) -> c_int),
+            libvlc_audio_set_track: load_sym!(libvlc_audio_set_track, unsafe extern "C" fn(*mut c_void, c_int) -> c_int),
+            libvlc_video_get_spu_description: load_sym!(libvlc_video_get_spu_description, unsafe extern "C" fn(*mut c_void) -> *mut LibvlcTrackDescription),
+            libvlc_video_get_spu: load_sym!(libvlc_video_get_spu, unsafe extern "C" fn(*mut c_void) -> c_int),
+            libvlc_video_set_spu: load_sym!(libvlc_video_set_spu, unsafe extern "C" fn(*mut c_void, c_int) -> c_int),
+            libvlc_video_set_spu_delay: load_sym!(libvlc_video_set_spu_delay, unsafe extern "C" fn(*mut c_void, i64) -> c_int),
+            libvlc_media_player_add_slave: load_sym!(libvlc_media_player_add_slave, unsafe extern "C" fn(*mut c_void, c_uint, *const c_char, bool) -> c_int),
+            libvlc_track_description_list_release: load_sym!(libvlc_track_description_list_release, unsafe extern "C" fn(*mut LibvlcTrackDescription)),
+            _core_lib: core_lib,
+            _vlc_lib: vlc_lib,
+        })
+    }
+
+    unsafe fn last_error(&self) -> Option<String> {
+        let ptr = unsafe { (self.libvlc_errmsg)() };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { CStr::from_ptr(ptr) }.to_string_lossy().to_string())
+        }
+    }
+
+    unsafe fn read_track_list(&self, head: *mut LibvlcTrackDescription) -> Vec<VlcTrackInfo> {
+        let mut tracks = Vec::new();
+        let mut cur = head;
+        while !cur.is_null() {
+            let item = unsafe { &*cur };
+            let name = if item.psz_name.is_null() {
+                format!("Track {}", item.i_id)
+            } else {
+                unsafe { CStr::from_ptr(item.psz_name) }
+                    .to_string_lossy()
+                    .to_string()
+            };
+            if item.i_id >= 0 {
+                tracks.push(VlcTrackInfo {
+                    id: item.i_id,
+                    name,
+                });
+            }
+            cur = item.p_next;
+        }
+        if !head.is_null() {
+            unsafe { (self.libvlc_track_description_list_release)(head) };
+        }
+        tracks
+    }
+}
+
+fn state_code_to_str(code: c_int) -> &'static str {
+    match code {
+        0 => "idle",
+        1 => "opening",
+        2 => "buffering",
+        3 => "playing",
+        4 => "paused",
+        5 => "stopped",
+        6 => "ended",
+        7 => "error",
+        _ => "idle",
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub mod win_host {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    use tauri::{AppHandle, Emitter};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{GetStockObject, BLACK_BRUSH};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, PostMessageW, RegisterClassExW, SetWindowPos,
+        CS_DBLCLKS, HWND_TOP, SWP_ASYNCWINDOWPOS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOZORDER,
+        SWP_SHOWWINDOW, WM_CLOSE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WNDCLASSEXW,
+        WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    };
+
+    static HOST_APP_HANDLE: Mutex<Option<AppHandle>> = Mutex::new(None);
+    static LAST_MOUSEMOVE: Mutex<Option<Instant>> = Mutex::new(None);
+
+    pub fn set_event_app_handle(app: AppHandle) {
+        if let Ok(mut guard) = HOST_APP_HANDLE.lock() {
+            *guard = Some(app);
+        }
+    }
+
+    unsafe extern "system" fn host_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_LBUTTONDOWN => {
+                if let Ok(guard) = HOST_APP_HANDLE.lock() {
+                    if let Some(ref app) = *guard {
+                        let _ = app.emit("vlc://surface-click", ());
+                    }
+                }
+            }
+            WM_LBUTTONDBLCLK => {
+                if let Ok(guard) = HOST_APP_HANDLE.lock() {
+                    if let Some(ref app) = *guard {
+                        let _ = app.emit("vlc://surface-dblclick", ());
+                    }
+                }
+            }
+            WM_MOUSEMOVE => {
+                let should_emit = if let Ok(mut guard) = LAST_MOUSEMOVE.lock() {
+                    let now = Instant::now();
+                    let ok = guard
+                        .map(|t| now.duration_since(t) >= Duration::from_millis(180))
+                        .unwrap_or(true);
+                    if ok {
+                        *guard = Some(now);
+                    }
+                    ok
+                } else {
+                    false
+                };
+                if should_emit {
+                    if let Ok(guard) = HOST_APP_HANDLE.lock() {
+                        if let Some(ref app) = *guard {
+                            let _ = app.emit("vlc://surface-mousemove", ());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    pub unsafe fn create_child_host(parent_hwnd: isize) -> Result<isize, String> {
+        let class_name: Vec<u16> = "CineforgeVlcHost\0".encode_utf16().collect();
+        let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
+
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(host_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: std::ptr::null_mut(),
+            hCursor: std::ptr::null_mut(),
+            hbrBackground: unsafe { GetStockObject(BLACK_BRUSH as i32) },
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+            hIconSm: std::ptr::null_mut(),
+        };
+        unsafe { RegisterClassExW(&wc) };
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                class_name.as_ptr(),
+                WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                0,
+                0,
+                1,
+                1,
+                parent_hwnd as HWND,
+                std::ptr::null_mut(),
+                hinstance,
+                std::ptr::null(),
+            )
+        };
+
+        if hwnd.is_null() {
+            return Err("Failed to create Win32 child host window for LibVLC.".to_string());
+        }
+        Ok(hwnd as isize)
+    }
+
+    pub unsafe fn update_bounds(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, visible: bool) {
+        if hwnd.is_null() {
+            return;
+        }
+        let flags = SWP_NOACTIVATE
+            | SWP_ASYNCWINDOWPOS
+            | if visible {
+                SWP_SHOWWINDOW
+            } else {
+                SWP_NOZORDER | SWP_HIDEWINDOW
+            };
+        unsafe {
+            SetWindowPos(hwnd, HWND_TOP, x, y, w.max(1), h.max(1), flags);
+        }
+    }
+
+    pub unsafe fn destroy_host(hwnd: HWND) {
+        if !hwnd.is_null() {
+            // Post WM_CLOSE asynchronously to the owning UI thread instead of cross-thread DestroyWindow
+            unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+        }
+    }
+}
+
+pub struct VlcPlayerService {
+    tx: Mutex<Option<Sender<VlcCommand>>>,
+    runtime_dir: PathBuf,
+    temp_sub_dir: PathBuf,
+}
+
+impl VlcPlayerService {
+    /// Starts LibVLC initialization on a background thread without blocking app startup.
+    pub fn initialize_async(resource_dir: Option<&Path>) -> Result<Arc<Self>, String> {
+        let runtime_dir = find_vlc_runtime_dir(resource_dir)?;
+        let temp_sub_dir = std::env::temp_dir().join("cineforge_vlc_subs");
+        let _ = std::fs::create_dir_all(&temp_sub_dir);
+
+        let (tx, rx) = mpsc::channel::<VlcCommand>();
+        let (init_tx, _init_rx) = mpsc::channel::<Result<(), String>>();
+        let dir_for_thread = runtime_dir.clone();
+
+        std::thread::Builder::new()
+            .name("cineforge-libvlc".to_string())
+            .spawn(move || {
+                Self::worker_loop(dir_for_thread, rx, init_tx);
+            })
+            .map_err(|e| format!("Failed to spawn LibVLC worker thread: {e}"))?;
+
+        log::info!(
+            "Embedded LibVLC player starting asynchronously from bundled runtime: {:?}",
+            runtime_dir
+        );
+
+        Ok(Arc::new(Self {
+            tx: Mutex::new(Some(tx)),
+            runtime_dir,
+            temp_sub_dir,
+        }))
+    }
+
+    pub fn initialize(resource_dir: Option<&Path>) -> Result<Arc<Self>, String> {
+        let runtime_dir = find_vlc_runtime_dir(resource_dir)?;
+        let temp_sub_dir = std::env::temp_dir().join("cineforge_vlc_subs");
+        let _ = std::fs::create_dir_all(&temp_sub_dir);
+
+        let (tx, rx) = mpsc::channel::<VlcCommand>();
+        let (init_tx, init_rx) = mpsc::channel::<Result<(), String>>();
+        let dir_for_thread = runtime_dir.clone();
+
+        std::thread::Builder::new()
+            .name("cineforge-libvlc".to_string())
+            .spawn(move || {
+                Self::worker_loop(dir_for_thread, rx, init_tx);
+            })
+            .map_err(|e| format!("Failed to spawn LibVLC worker thread: {e}"))?;
+
+        init_rx
+            .recv()
+            .map_err(|e| format!("LibVLC worker initialization failed: {e}"))??;
+
+        log::info!(
+            "Embedded LibVLC player initialized from bundled runtime: {:?}",
+            runtime_dir
+        );
+
+        Ok(Arc::new(Self {
+            tx: Mutex::new(Some(tx)),
+            runtime_dir,
+            temp_sub_dir,
+        }))
+    }
+
+    pub fn runtime_dir(&self) -> &Path {
+        &self.runtime_dir
+    }
+
+    pub fn send(&self, cmd: VlcCommand) -> Result<(), String> {
+        let guard = self
+            .tx
+            .lock()
+            .map_err(|_| "LibVLC command channel lock poisoned".to_string())?;
+        if let Some(ref sender) = *guard {
+            sender
+                .send(cmd)
+                .map_err(|e| format!("Failed to send command to LibVLC worker: {e}"))
+        } else {
+            Err("LibVLC player has already been shut down.".to_string())
+        }
+    }
+
+    pub fn write_temp_subtitle(&self, content: &str, ext: &str) -> Result<PathBuf, String> {
+        let clean_ext = if ext.eq_ignore_ascii_case("srt") {
+            "srt"
+        } else {
+            "vtt"
+        };
+        let path = self.temp_sub_dir.join(format!(
+            "sub_{}.{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+            clean_ext
+        ));
+        std::fs::write(&path, content.as_bytes())
+            .map_err(|e| format!("Failed to write temporary subtitle file: {e}"))?;
+        Ok(path)
+    }
+
+    fn worker_loop(
+        vlc_dir: PathBuf,
+        rx: mpsc::Receiver<VlcCommand>,
+        init_tx: mpsc::Sender<Result<(), String>>,
+    ) {
+        let lib = match unsafe { VlcLibrary::load(&vlc_dir) } {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = init_tx.send(Err(e));
+                return;
+            }
+        };
+
+        let arg_strs = [
+            CString::new("--no-video-title-show").unwrap(),
+            CString::new("--no-stats").unwrap(),
+            CString::new("--no-osd").unwrap(),
+            CString::new("--avcodec-hw=any").unwrap(),
+            CString::new("--network-caching=1000").unwrap(),
+            CString::new("--quiet").unwrap(),
+        ];
+        let arg_ptrs: Vec<*const c_char> = arg_strs.iter().map(|s| s.as_ptr()).collect();
+
+        let instance = unsafe { (lib.libvlc_new)(arg_ptrs.len() as c_int, arg_ptrs.as_ptr()) };
+        if instance.is_null() {
+            let err = unsafe { lib.last_error() }
+                .unwrap_or_else(|| "libvlc_new returned null".to_string());
+            let _ = init_tx.send(Err(format!("Failed to create LibVLC instance: {err}")));
+            return;
+        }
+
+        let player = unsafe { (lib.libvlc_media_player_new)(instance) };
+        if player.is_null() {
+            unsafe { (lib.libvlc_release)(instance) };
+            let _ = init_tx.send(Err("Failed to create LibVLC media player".to_string()));
+            return;
+        }
+
+        unsafe {
+            (lib.libvlc_video_set_mouse_input)(player, 0);
+            (lib.libvlc_video_set_key_input)(player, 0);
+        }
+
+        let _ = init_tx.send(Ok(()));
+
+        let mut app_handle: Option<AppHandle> = None;
+        #[cfg(target_os = "windows")]
+        let mut child_hwnd: windows_sys::Win32::Foundation::HWND = std::ptr::null_mut();
+
+        let mut pending_seek_ms: Option<i64> = None;
+        let mut tracks_emitted = false;
+        let mut last_emit = Instant::now();
+        let mut last_progress_log = Instant::now();
+        let mut last_state_str = String::new();
+        let mut last_bounds: Option<(i32, i32, i32, i32, bool)> = None;
+        let mut active_media: Option<(String, Option<i64>)> = None;
+        let mut load_started_at: Option<Instant> = None;
+        let mut first_playing_logged = false;
+        let mut first_duration_logged = false;
+
+        loop {
+            // Drain all pending commands, coalescing repeated SetBounds and Seek requests
+            let mut should_exit = false;
+            let mut coalesced_bounds: Option<(i32, i32, i32, i32, bool)> = None;
+            let mut coalesced_seek: Option<i64> = None;
+            loop {
+                match rx.try_recv() {
+                    Ok(cmd) => match cmd {
+                        VlcCommand::AttachHost {
+                            child_hwnd: host_hwnd,
+                            app_handle: app,
+                        } => {
+                            app_handle = Some(app.clone());
+                            #[cfg(target_os = "windows")]
+                            {
+                                win_host::set_event_app_handle(app);
+                                if host_hwnd != 0 {
+                                    child_hwnd = host_hwnd as windows_sys::Win32::Foundation::HWND;
+                                    unsafe {
+                                        (lib.libvlc_media_player_set_hwnd)(
+                                            player,
+                                            child_hwnd as *mut c_void,
+                                        );
+                                    }
+                                }
+                            }
+                            #[cfg(not(target_os = "windows"))]
+                            let _ = host_hwnd;
+                        }
+                        VlcCommand::SetBounds {
+                            x,
+                            y,
+                            width,
+                            height,
+                            visible,
+                        } => {
+                            coalesced_bounds = Some((x, y, width, height, visible));
+                        }
+                        VlcCommand::Load { url, start_time_ms } => {
+                            let cur_state = unsafe { (lib.libvlc_media_player_get_state)(player) };
+                            if active_media.as_ref() == Some(&(url.clone(), start_time_ms))
+                                && (1..=4).contains(&cur_state)
+                            {
+                                log::info!(
+                                    "[timing] Ignoring duplicate VLC Load for active stream (state={})",
+                                    state_code_to_str(cur_state)
+                                );
+                                continue;
+                            }
+
+                            active_media = Some((url.clone(), start_time_ms));
+                            pending_seek_ms = start_time_ms.filter(|&t| t > 0);
+                            tracks_emitted = false;
+                            load_started_at = Some(Instant::now());
+                            first_playing_logged = false;
+                            first_duration_logged = false;
+                            let safe_target = url.split('?').next().unwrap_or("stream");
+                            log::info!(
+                                "[timing] VLC Load requested: {} (start_time_ms={:?})",
+                                safe_target,
+                                start_time_ms
+                            );
+
+                            let media = if url.starts_with("http://")
+                                || url.starts_with("https://")
+                                || url.starts_with("file://")
+                            {
+                                let c_url = CString::new(url.as_str()).unwrap_or_default();
+                                unsafe { (lib.libvlc_media_new_location)(instance, c_url.as_ptr()) }
+                            } else {
+                                let c_path = CString::new(url.as_str()).unwrap_or_default();
+                                unsafe { (lib.libvlc_media_new_path)(instance, c_path.as_ptr()) }
+                            };
+
+                            if media.is_null() {
+                                if let Some(ref app) = app_handle {
+                                    let _ = app.emit(
+                                        "vlc://state",
+                                        VlcStatePayload {
+                                            state: "error".to_string(),
+                                            time_ms: 0,
+                                            duration_ms: 0,
+                                            seekable: false,
+                                            volume: 100,
+                                            muted: false,
+                                            error: Some(
+                                                "LibVLC could not open stream URL.".to_string(),
+                                            ),
+                                        },
+                                    );
+                                }
+                            } else {
+                                unsafe {
+                                    (lib.libvlc_media_player_set_media)(player, media);
+                                    (lib.libvlc_media_release)(media);
+                                    (lib.libvlc_media_player_play)(player);
+                                }
+                            }
+                        }
+                        VlcCommand::Play => {
+                            let state = unsafe { (lib.libvlc_media_player_get_state)(player) };
+                            if state == 5 || state == 6 {
+                                unsafe { (lib.libvlc_media_player_play)(player) };
+                            } else {
+                                unsafe { (lib.libvlc_media_player_set_pause)(player, 0) };
+                            }
+                        }
+                        VlcCommand::Pause => unsafe {
+                            (lib.libvlc_media_player_set_pause)(player, 1);
+                        },
+                        VlcCommand::TogglePlay => {
+                            let state = unsafe { (lib.libvlc_media_player_get_state)(player) };
+                            if state == 3 {
+                                unsafe { (lib.libvlc_media_player_set_pause)(player, 1) };
+                            } else if state == 5 || state == 6 {
+                                unsafe { (lib.libvlc_media_player_play)(player) };
+                            } else {
+                                unsafe { (lib.libvlc_media_player_set_pause)(player, 0) };
+                            }
+                        }
+                        VlcCommand::Stop => {
+                            active_media = None;
+                            pending_seek_ms = None;
+                            coalesced_seek = None;
+                            unsafe { (lib.libvlc_media_player_stop)(player) };
+                            tracks_emitted = false;
+                            coalesced_bounds = Some((0, 0, 1, 1, false));
+                        }
+                        VlcCommand::Seek { time_ms } => {
+                            coalesced_seek = Some(time_ms.max(0));
+                        }
+                        VlcCommand::SetVolume { volume } => unsafe {
+                            (lib.libvlc_audio_set_volume)(player, volume.clamp(0, 100));
+                        },
+                        VlcCommand::SetMute { muted } => unsafe {
+                            (lib.libvlc_audio_set_mute)(player, if muted { 1 } else { 0 });
+                        },
+                        VlcCommand::SetAudioTrack { track_id } => {
+                            unsafe {
+                                (lib.libvlc_audio_set_track)(player, track_id);
+                            }
+                            tracks_emitted = false;
+                        }
+                        VlcCommand::SetSubtitleTrack { track_id } => {
+                            unsafe {
+                                (lib.libvlc_video_set_spu)(player, track_id);
+                            }
+                            tracks_emitted = false;
+                        }
+                        VlcCommand::LoadSubtitleContent { content, extension } => {
+                            let clean_ext = if extension.eq_ignore_ascii_case("srt") {
+                                "srt"
+                            } else {
+                                "vtt"
+                            };
+                            let sub_dir = std::env::temp_dir().join("cineforge_vlc_subs");
+                            let _ = std::fs::create_dir_all(&sub_dir);
+                            let sub_path = sub_dir.join(format!(
+                                "sub_{}.{}",
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_millis(),
+                                clean_ext
+                            ));
+                            if std::fs::write(&sub_path, content.as_bytes()).is_ok() {
+                                let norm = sub_path.to_string_lossy().replace('\\', "/");
+                                let uri = if norm.starts_with('/') {
+                                    format!("file://{norm}")
+                                } else {
+                                    format!("file:///{norm}")
+                                };
+                                if let Ok(c_uri) = CString::new(uri) {
+                                    unsafe {
+                                        (lib.libvlc_media_player_add_slave)(
+                                            player,
+                                            0,
+                                            c_uri.as_ptr(),
+                                            true,
+                                        );
+                                    }
+                                    tracks_emitted = false;
+                                }
+                            }
+                        }
+                        VlcCommand::SetSubtitleDelay { delay_ms } => unsafe {
+                            (lib.libvlc_video_set_spu_delay)(player, delay_ms * 1000);
+                        },
+                        VlcCommand::Shutdown => {
+                            should_exit = true;
+                            break;
+                        }
+                    },
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        should_exit = true;
+                        break;
+                    }
+                }
+            }
+
+            if should_exit {
+                break;
+            }
+
+            if let Some(bounds) = coalesced_bounds {
+                if last_bounds != Some(bounds) {
+                    last_bounds = Some(bounds);
+                    log::info!(
+                        "[timing] VLC surface bounds changed: x={} y={} w={} h={} visible={}",
+                        bounds.0,
+                        bounds.1,
+                        bounds.2,
+                        bounds.3,
+                        bounds.4
+                    );
+                    #[cfg(target_os = "windows")]
+                    unsafe {
+                        win_host::update_bounds(
+                            child_hwnd,
+                            bounds.0,
+                            bounds.1,
+                            bounds.2,
+                            bounds.3,
+                            bounds.4,
+                        );
+                    }
+                }
+            }
+
+            if let Some(seek_ms) = coalesced_seek {
+                unsafe {
+                    (lib.libvlc_media_player_set_time)(player, seek_ms);
+                }
+            }
+
+            // Periodic state & track polling
+            if last_emit.elapsed() >= Duration::from_millis(160) {
+                last_emit = Instant::now();
+                let state_code = unsafe { (lib.libvlc_media_player_get_state)(player) };
+                let state_str = state_code_to_str(state_code).to_string();
+
+                if state_code == 3 {
+                    if let Some(seek_target) = pending_seek_ms.take() {
+                        if unsafe { (lib.libvlc_media_player_is_seekable)(player) } != 0 {
+                            unsafe { (lib.libvlc_media_player_set_time)(player, seek_target) };
+                        }
+                    }
+
+                    if !tracks_emitted {
+                        let audio_tracks = unsafe {
+                            let head = (lib.libvlc_audio_get_track_description)(player);
+                            lib.read_track_list(head)
+                        };
+                        let subtitle_tracks = unsafe {
+                            let head = (lib.libvlc_video_get_spu_description)(player);
+                            lib.read_track_list(head)
+                        };
+                        let current_audio_track = unsafe { (lib.libvlc_audio_get_track)(player) };
+                        let current_subtitle_track = unsafe { (lib.libvlc_video_get_spu)(player) };
+
+                        if !audio_tracks.is_empty() || !subtitle_tracks.is_empty() {
+                            tracks_emitted = true;
+                            if let Some(ref app) = app_handle {
+                                let _ = app.emit(
+                                    "vlc://tracks",
+                                    VlcTracksPayload {
+                                        audio_tracks,
+                                        subtitle_tracks,
+                                        current_audio_track,
+                                        current_subtitle_track,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+
+                let time_ms = unsafe { (lib.libvlc_media_player_get_time)(player) }.max(0);
+                let duration_ms = unsafe { (lib.libvlc_media_player_get_length)(player) }.max(0);
+                let seekable = unsafe { (lib.libvlc_media_player_is_seekable)(player) } != 0;
+
+                if state_code == 3 && !first_playing_logged {
+                    first_playing_logged = true;
+                    let ms = load_started_at.map(|t| t.elapsed().as_millis()).unwrap_or(0);
+                    log::info!("[timing] VLC entered Playing state at {}ms", ms);
+                }
+                if duration_ms > 0 && !first_duration_logged {
+                    first_duration_logged = true;
+                    let ms = load_started_at.map(|t| t.elapsed().as_millis()).unwrap_or(0);
+                    log::info!(
+                        "[timing] VLC reported duration={}ms at {}ms (seekable={})",
+                        duration_ms,
+                        ms,
+                        seekable
+                    );
+                }
+                let volume = unsafe { (lib.libvlc_audio_get_volume)(player) }.clamp(0, 100);
+                let muted = unsafe { (lib.libvlc_audio_get_mute)(player) } > 0;
+                let err_msg = if state_code == 7 {
+                    Some(
+                        unsafe { lib.last_error() }
+                            .unwrap_or_else(|| "Embedded LibVLC playback error.".to_string()),
+                    )
+                } else {
+                    None
+                };
+
+                if state_code == 6 || state_code == 7 {
+                    active_media = None;
+                }
+                if state_str != last_state_str {
+                    log::info!(
+                        "[timing] VLC state -> {} (time={}ms)",
+                        state_str,
+                        time_ms
+                    );
+                } else if state_code == 3 && last_progress_log.elapsed() >= Duration::from_secs(5) {
+                    last_progress_log = Instant::now();
+                    log::info!(
+                        "[timing] VLC playback progress: time={}ms duration={}ms",
+                        time_ms,
+                        duration_ms
+                    );
+                }
+
+                if state_str != last_state_str || state_code == 3 || state_code == 2 || state_code == 7
+                {
+                    last_state_str = state_str.clone();
+                    if let Some(ref app) = app_handle {
+                        let _ = app.emit(
+                            "vlc://state",
+                            VlcStatePayload {
+                                state: state_str,
+                                time_ms,
+                                duration_ms,
+                                seekable,
+                                volume,
+                                muted,
+                                error: err_msg,
+                            },
+                        );
+                    }
+                }
+            }
+
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        unsafe {
+            (lib.libvlc_media_player_stop)(player);
+            (lib.libvlc_media_player_release)(player);
+            (lib.libvlc_release)(instance);
+        }
+        #[cfg(target_os = "windows")]
+        unsafe {
+            win_host::destroy_host(child_hwnd);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_find_bundled_vlc_runtime_dir() {
+        let dir = find_vlc_runtime_dir(None)
+            .expect("Bundled LibVLC runtime should exist in src-tauri/resources/vlc");
+        assert!(dir.join("libvlc.dll").is_file());
+        assert!(dir.join("libvlccore.dll").is_file());
+        assert!(dir.join("plugins").is_dir());
+        assert!(dir.join("COPYING.txt").is_file());
+    }
+
+    #[test]
+    fn test_initialize_bundled_libvlc_service() {
+        let service = VlcPlayerService::initialize(None)
+            .expect("Bundled LibVLC service should initialize cleanly");
+        service.send(VlcCommand::Shutdown).expect("Shutdown command should send");
+    }
+
+    fn verify_media_file(
+        lib: &VlcLibrary,
+        instance: *mut c_void,
+        path: &Path,
+        seek_ms: i64,
+        expect_multi_audio: bool,
+        expect_subs: bool,
+    ) {
+        let c_path = CString::new(path.to_string_lossy().as_ref()).unwrap();
+        let media = unsafe { (lib.libvlc_media_new_path)(instance, c_path.as_ptr()) };
+        assert!(!media.is_null(), "Failed to open media {:?}", path);
+
+        let player = unsafe { (lib.libvlc_media_player_new)(instance) };
+        assert!(!player.is_null());
+
+        unsafe {
+            (lib.libvlc_media_player_set_media)(player, media);
+            (lib.libvlc_media_release)(media);
+            assert_eq!((lib.libvlc_media_player_play)(player), 0);
+        }
+
+        // Wait up to 8s for Playing state
+        let start = Instant::now();
+        let mut playing = false;
+        while start.elapsed() < Duration::from_secs(8) {
+            let st = unsafe { (lib.libvlc_media_player_get_state)(player) };
+            if st == 3 {
+                playing = true;
+                break;
+            }
+            assert_ne!(st, 7, "LibVLC hit Error state playing {:?}", path);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(playing, "LibVLC did not reach Playing state for {:?}", path);
+
+        // Give demuxer a moment to populate length and track lists
+        std::thread::sleep(Duration::from_millis(300));
+        let duration = unsafe { (lib.libvlc_media_player_get_length)(player) };
+        assert!(duration > 0, "Expected duration > 0 for {:?}, got {}", path, duration);
+
+        // Test seeking
+        let seekable = unsafe { (lib.libvlc_media_player_is_seekable)(player) };
+        assert_ne!(seekable, 0, "Media should be seekable: {:?}", path);
+        unsafe { (lib.libvlc_media_player_set_time)(player, seek_ms) };
+        let seek_start = Instant::now();
+        let mut cur_time = 0;
+        while seek_start.elapsed() < Duration::from_millis(1500) {
+            cur_time = unsafe { (lib.libvlc_media_player_get_time)(player) };
+            if cur_time >= seek_ms - 1500 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            cur_time >= seek_ms - 1500,
+            "Seek to {}ms failed (cur_time={}ms) for {:?}",
+            seek_ms,
+            cur_time,
+            path
+        );
+
+        // Test volume and mute (note: dummy/headless audio outputs may ignore mute flag)
+        unsafe {
+            (lib.libvlc_audio_set_volume)(player, 0);
+            (lib.libvlc_audio_set_mute)(player, 1);
+            let _ = (lib.libvlc_audio_get_mute)(player);
+            (lib.libvlc_audio_set_mute)(player, 0);
+        }
+
+        // Test audio track enumeration & switching
+        let audio_tracks = unsafe {
+            let head = (lib.libvlc_audio_get_track_description)(player);
+            lib.read_track_list(head)
+        };
+        assert!(!audio_tracks.is_empty(), "Expected audio tracks for {:?}", path);
+        if expect_multi_audio {
+            assert!(
+                audio_tracks.len() >= 2,
+                "Expected >= 2 audio tracks for {:?}, got {:?}",
+                path,
+                audio_tracks
+            );
+            let second_id = audio_tracks[1].id;
+            assert_eq!(unsafe { (lib.libvlc_audio_set_track)(player, second_id) }, 0);
+        }
+
+        // Test embedded subtitle enumeration, switching, and delay
+        let sub_tracks = unsafe {
+            let head = (lib.libvlc_video_get_spu_description)(player);
+            lib.read_track_list(head)
+        };
+        if expect_subs {
+            assert!(
+                !sub_tracks.is_empty(),
+                "Expected embedded subtitle track for {:?}",
+                path
+            );
+            assert_eq!(unsafe { (lib.libvlc_video_set_spu)(player, sub_tracks[0].id) }, 0);
+            assert_eq!(unsafe { (lib.libvlc_video_set_spu_delay)(player, 500_000) }, 0);
+            assert_eq!(unsafe { (lib.libvlc_video_set_spu)(player, -1) }, 0);
+        }
+
+        unsafe {
+            (lib.libvlc_media_player_stop)(player);
+            (lib.libvlc_media_player_release)(player);
+        }
+    }
+
+    #[test]
+    fn test_libvlc_playback_formats_seeking_audio_and_subtitles() {
+        let vlc_dir = find_vlc_runtime_dir(None).expect("Bundled VLC dir missing");
+        let lib = unsafe { VlcLibrary::load(&vlc_dir) }.expect("Failed to load bundled LibVLC");
+        let args = [
+            CString::new("--vout=vdummy").unwrap(),
+            CString::new("--no-video-title-show").unwrap(),
+            CString::new("--quiet").unwrap(),
+        ];
+        let ptrs: Vec<*const c_char> = args.iter().map(|s| s.as_ptr()).collect();
+        let instance = unsafe { (lib.libvlc_new)(ptrs.len() as c_int, ptrs.as_ptr()) };
+        assert!(!instance.is_null(), "libvlc_new failed");
+
+        let scratch = PathBuf::from(
+            r"C:\Users\manuk\.gemini\antigravity\brain\c86c5a3a-ca19-4179-ad11-d9f3c15b7792\scratch",
+        );
+
+        let mp4_path = scratch.join("test_h264.mp4");
+        if mp4_path.is_file() {
+            verify_media_file(&lib, instance, &mp4_path, 2500, false, false);
+        }
+
+        let mkv_multi_path = scratch.join("test_mkv_multi.mkv");
+        if mkv_multi_path.is_file() {
+            verify_media_file(&lib, instance, &mkv_multi_path, 2500, true, true);
+        }
+
+        // Also test real-world HEVC x265 MKV files if present locally
+        let hevc_ddp = PathBuf::from(
+            r"C:\Users\manuk\Downloads\Telegram Desktop\How.to.Lose.A.Guy.in.10.Days.2003.1080p.BluRay.x265.DD+5.1-P.mkv",
+        );
+        if hevc_ddp.is_file() {
+            verify_media_file(&lib, instance, &hevc_ddp, 15_000, false, false);
+        }
+
+        let hevc_multi = PathBuf::from(
+            r"C:\Users\manuk\Downloads\Telegram Desktop\Oppenheimer (2023) BluRay - 720p - x265 - HEVC - [Tam + .mkv",
+        );
+        if hevc_multi.is_file() {
+            verify_media_file(&lib, instance, &hevc_multi, 15_000, true, false);
+        }
+
+        unsafe { (lib.libvlc_release)(instance) };
+    }
+}

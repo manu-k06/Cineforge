@@ -1,0 +1,465 @@
+import { useState, useRef, useEffect, useCallback } from 'react'
+import { invoke, isTauri } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+
+/**
+ * Manages embedded LibVLC playback, native viewport bounds synchronization,
+ * race-safe Tauri event subscriptions, and single-owner window fullscreen state.
+ */
+export function useVlcPlayer({
+  streamUrl,
+  initialProgressSeconds = 0,
+  candidate,
+  group,
+  onReconnectStream,
+  onVideoEnded,
+  videoViewportRef,
+  isSubtitleMenuOpen,
+}) {
+  const [isPlaying, setIsPlaying] = useState(false)
+  const [isBuffering, setIsBuffering] = useState(true)
+  const [currentTime, setCurrentTime] = useState(0)
+  const [duration, setDuration] = useState(0)
+  const [volume, setVolume] = useState(1)
+  const [isMuted, setIsMuted] = useState(false)
+  const [isFullscreen, setIsFullscreen] = useState(false)
+  const [controlsVisible, setControlsVisible] = useState(true)
+  const [hasPlaybackError, setHasPlaybackError] = useState(false)
+  const [vlcErrorMessage, setVlcErrorMessage] = useState('')
+  const [isReconnecting, setIsReconnecting] = useState(false)
+
+  const [vlcAudioTracks, setVlcAudioTracks] = useState([])
+  const [vlcSubtitleTracks, setVlcSubtitleTracks] = useState([])
+  const [selectedAudioTrackId, setSelectedAudioTrackId] = useState(null)
+  const [selectedVlcSubId, setSelectedVlcSubId] = useState(-1)
+
+  const currentTimeRef = useRef(0)
+  const durationRef = useRef(0)
+  const endedTriggeredRef = useRef(false)
+  const hasAutoReconnectedRef = useRef(false)
+  const hideTimeoutRef = useRef(null)
+  const isFullscreenRef = useRef(false)
+
+  useEffect(() => {
+    currentTimeRef.current = currentTime
+  }, [currentTime])
+
+  useEffect(() => {
+    durationRef.current = duration
+  }, [duration])
+
+  useEffect(() => {
+    isFullscreenRef.current = isFullscreen
+  }, [isFullscreen])
+
+  // Auto-hide controls after 3.5s of inactivity while playing
+  const scheduleHideControls = useCallback(() => {
+    if (hideTimeoutRef.current) clearTimeout(hideTimeoutRef.current)
+    if (isPlaying) {
+      hideTimeoutRef.current = setTimeout(() => {
+        setControlsVisible(false)
+      }, 3500)
+    }
+  }, [isPlaying])
+
+  const handleMouseMove = useCallback(() => {
+    setControlsVisible(true)
+    scheduleHideControls()
+  }, [scheduleHideControls])
+
+  useEffect(() => {
+    if (isPlaying) {
+      scheduleHideControls()
+    } else {
+      if (hideTimeoutRef.current) clearTimeout(hideTimeoutRef.current)
+      setControlsVisible(true)
+    }
+    return () => {
+      if (hideTimeoutRef.current) clearTimeout(hideTimeoutRef.current)
+    }
+  }, [isPlaying, scheduleHideControls])
+
+  // Single authoritative fullscreen owner: Tauri main window
+  const setFullscreenState = useCallback(async (nextFs) => {
+    setControlsVisible(true)
+    if (!isTauri()) {
+      setIsFullscreen(Boolean(nextFs))
+      return
+    }
+    try {
+      const actualFs = await invoke('vlc_set_fullscreen', { fullscreen: Boolean(nextFs) })
+      setIsFullscreen(Boolean(actualFs))
+    } catch (err) {
+      console.warn('Failed to update window fullscreen state:', err)
+      try {
+        const currentFs = await invoke('vlc_get_fullscreen')
+        setIsFullscreen(Boolean(currentFs))
+      } catch {
+        // Keep existing state if query also fails
+      }
+      setVlcErrorMessage(
+        typeof err === 'string' ? err : err?.message || 'Could not change fullscreen state.'
+      )
+    }
+  }, [])
+
+  const toggleFullscreen = useCallback(() => {
+    setFullscreenState(!isFullscreenRef.current)
+  }, [setFullscreenState])
+
+  // Escape exits fullscreen; cleanup only removes the keyboard listener
+  useEffect(() => {
+    const handleKey = (e) => {
+      if (e.key === 'Escape' && isFullscreenRef.current) {
+        setFullscreenState(false)
+      }
+    }
+    window.addEventListener('keydown', handleKey)
+    return () => {
+      window.removeEventListener('keydown', handleKey)
+    }
+  }, [setFullscreenState])
+
+  // Sync React fullscreen state with OS window on mount & resize (e.g. OS un-fullscreen)
+  useEffect(() => {
+    if (!isTauri()) return
+    const syncOsFullscreen = () => {
+      invoke('vlc_get_fullscreen')
+        .then((actual) => {
+          setIsFullscreen(Boolean(actual))
+        })
+        .catch(() => {})
+    }
+    syncOsFullscreen()
+    window.addEventListener('resize', syncOsFullscreen)
+    return () => {
+      window.removeEventListener('resize', syncOsFullscreen)
+    }
+  }, [])
+
+  // Exit OS fullscreen when leaving WatchPage only if actually in fullscreen
+  useEffect(() => {
+    return () => {
+      if (isFullscreenRef.current && isTauri()) {
+        invoke('vlc_set_fullscreen', { fullscreen: false }).catch((err) => {
+          console.warn('Failed to exit fullscreen on player unmount:', err)
+        })
+      }
+    }
+  }, [])
+
+  const latestEventDepsRef = useRef({
+    candidate,
+    group,
+    initialProgressSeconds,
+    onReconnectStream,
+    onVideoEnded,
+  })
+  useEffect(() => {
+    latestEventDepsRef.current = {
+      candidate,
+      group,
+      initialProgressSeconds,
+      onReconnectStream,
+      onVideoEnded,
+    }
+  }, [candidate, group, initialProgressSeconds, onReconnectStream, onVideoEnded])
+
+  // Race-safe Tauri event listener subscription
+  useEffect(() => {
+    if (!isTauri()) return
+    let disposed = false
+    const unlisteners = []
+
+    const register = async (eventName, handler) => {
+      const unlisten = await listen(eventName, handler)
+      if (disposed) {
+        unlisten()
+      } else {
+        unlisteners.push(unlisten)
+      }
+    }
+
+    const setup = async () => {
+      await register('vlc://state', async (event) => {
+        const p = event.payload || {}
+        const st = p.state || 'idle'
+        setIsPlaying(st === 'playing')
+        setIsBuffering(st === 'opening' || st === 'buffering')
+        if (typeof p.timeMs === 'number') setCurrentTime(p.timeMs / 1000)
+        if (typeof p.durationMs === 'number' && p.durationMs > 0) setDuration(p.durationMs / 1000)
+        if (typeof p.volume === 'number' && p.volume >= 0) setVolume(p.volume / 100)
+        if (typeof p.muted === 'boolean') setIsMuted(p.muted)
+
+        if (st === 'ended' && !endedTriggeredRef.current) {
+          endedTriggeredRef.current = true
+          latestEventDepsRef.current.onVideoEnded?.(durationRef.current)
+        } else if (st === 'error') {
+          const {
+            onReconnectStream: reconnectFn,
+            candidate: curCand,
+            group: curGrp,
+            initialProgressSeconds: initSecs,
+          } = latestEventDepsRef.current
+          if (reconnectFn && !hasAutoReconnectedRef.current) {
+            hasAutoReconnectedRef.current = true
+            setIsReconnecting(true)
+            try {
+              await reconnectFn(curCand, curGrp, currentTimeRef.current || initSecs)
+              return
+            } catch (recErr) {
+              console.warn('Auto-reconnect after LibVLC error failed:', recErr)
+            } finally {
+              setIsReconnecting(false)
+            }
+          }
+          setVlcErrorMessage(p.error || 'Embedded LibVLC could not play this stream.')
+          setHasPlaybackError(true)
+        }
+      })
+
+      await register('vlc://tracks', (event) => {
+        const p = event.payload || {}
+        setVlcAudioTracks(Array.isArray(p.audioTracks) ? p.audioTracks : [])
+        setVlcSubtitleTracks(Array.isArray(p.subtitleTracks) ? p.subtitleTracks : [])
+        if (typeof p.currentAudioTrack === 'number') setSelectedAudioTrackId(p.currentAudioTrack)
+        if (typeof p.currentSubtitleTrack === 'number') setSelectedVlcSubId(p.currentSubtitleTrack)
+      })
+
+      await register('vlc://surface-click', () => {
+        invoke('vlc_toggle_play').catch((err) => {
+          console.warn('Failed to toggle playback from surface click:', err)
+        })
+        setControlsVisible(true)
+      })
+
+      await register('vlc://surface-dblclick', () => {
+        setFullscreenState(!isFullscreenRef.current)
+      })
+
+      await register('vlc://surface-mousemove', () => {
+        setControlsVisible(true)
+      })
+    }
+
+    setup()
+    return () => {
+      disposed = true
+      while (unlisteners.length > 0) {
+        const u = unlisteners.pop()
+        if (u) u()
+      }
+    }
+  }, [setFullscreenState])
+
+  // Load stream into embedded LibVLC and stop cleanly on real unmount (idempotent under StrictMode)
+  const activeLoadedStreamRef = useRef(null)
+  const pendingStopTimerRef = useRef(null)
+
+  useEffect(() => {
+    if (!isTauri() || !streamUrl) return
+    const startMs =
+      initialProgressSeconds && initialProgressSeconds > 0
+        ? Math.round(initialProgressSeconds * 1000)
+        : null
+    const streamKey = `${streamUrl}|${startMs ?? ''}`
+
+    if (pendingStopTimerRef.current) {
+      clearTimeout(pendingStopTimerRef.current)
+      pendingStopTimerRef.current = null
+    }
+
+    if (activeLoadedStreamRef.current !== streamKey) {
+      endedTriggeredRef.current = false
+      hasAutoReconnectedRef.current = false
+      setHasPlaybackError(false)
+      setVlcErrorMessage('')
+      activeLoadedStreamRef.current = streamKey
+      invoke('vlc_load', { url: streamUrl, startTimeMs: startMs }).catch((err) => {
+        activeLoadedStreamRef.current = null
+        setVlcErrorMessage(typeof err === 'string' ? err : err?.message || 'Failed to load stream in LibVLC.')
+        setHasPlaybackError(true)
+      })
+    }
+
+    return () => {
+      pendingStopTimerRef.current = setTimeout(() => {
+        pendingStopTimerRef.current = null
+        activeLoadedStreamRef.current = null
+        invoke('vlc_stop').catch(() => {})
+      }, 60)
+    }
+  }, [streamUrl, initialProgressSeconds])
+
+  // Keep native Win32 LibVLC child HWND aligned with videoViewportRef (deduplicated)
+  const lastVlcBoundsRef = useRef(null)
+  const syncVlcBounds = useCallback(() => {
+    if (!isTauri() || !videoViewportRef.current) return
+    const rect = videoViewportRef.current.getBoundingClientRect()
+    const dpr = window.devicePixelRatio || 1
+    const shouldShow =
+      !hasPlaybackError &&
+      !isReconnecting &&
+      Boolean(streamUrl) &&
+      rect.width > 2 &&
+      rect.height > 2
+    const next = {
+      x: Math.round(rect.left * dpr),
+      y: Math.round(rect.top * dpr),
+      width: Math.max(1, Math.round(rect.width * dpr)),
+      height: Math.max(1, Math.round(rect.height * dpr)),
+      visible: shouldShow,
+    }
+    const prev = lastVlcBoundsRef.current
+    if (
+      prev &&
+      prev.x === next.x &&
+      prev.y === next.y &&
+      prev.width === next.width &&
+      prev.height === next.height &&
+      prev.visible === next.visible
+    ) {
+      return
+    }
+    lastVlcBoundsRef.current = next
+    invoke('vlc_set_bounds', next).catch(() => {})
+  }, [hasPlaybackError, isReconnecting, streamUrl, videoViewportRef])
+
+  useEffect(() => {
+    syncVlcBounds()
+    const raf = requestAnimationFrame(syncVlcBounds)
+    const el = videoViewportRef.current
+    const ro = el && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncVlcBounds) : null
+    if (ro && el) ro.observe(el)
+    window.addEventListener('resize', syncVlcBounds)
+    window.addEventListener('scroll', syncVlcBounds, true)
+    return () => {
+      cancelAnimationFrame(raf)
+      if (ro) ro.disconnect()
+      window.removeEventListener('resize', syncVlcBounds)
+      window.removeEventListener('scroll', syncVlcBounds, true)
+    }
+  }, [syncVlcBounds, isFullscreen, isSubtitleMenuOpen, videoViewportRef])
+
+  // Transport controls
+  const togglePlay = useCallback(() => {
+    if (!isTauri()) return
+    invoke('vlc_toggle_play').catch((err) => {
+      console.warn('Failed to toggle playback:', err)
+    })
+    setControlsVisible(true)
+  }, [])
+
+  const seekTimerRef = useRef(null)
+  const pendingSeekMsRef = useRef(null)
+  const handleSeek = useCallback((e) => {
+    const time = parseFloat(e.target.value)
+    setCurrentTime(time)
+    if (isTauri()) {
+      pendingSeekMsRef.current = Math.round(time * 1000)
+      if (!seekTimerRef.current) {
+        seekTimerRef.current = setTimeout(() => {
+          seekTimerRef.current = null
+          const targetMs = pendingSeekMsRef.current
+          if (typeof targetMs === 'number') {
+            pendingSeekMsRef.current = null
+            invoke('vlc_seek', { timeMs: targetMs }).catch(() => {})
+          }
+        }, 90)
+      }
+    }
+  }, [])
+
+  const skipTime = useCallback(
+    (seconds) => {
+      const target = Math.max(0, Math.min(durationRef.current || 0, currentTimeRef.current + seconds))
+      setCurrentTime(target)
+      if (isTauri()) {
+        invoke('vlc_seek', { timeMs: Math.round(target * 1000) }).catch(() => {})
+      }
+    },
+    []
+  )
+
+  const handleVolumeChange = useCallback((e) => {
+    const val = parseFloat(e.target.value)
+    setVolume(val)
+    const muted = val === 0
+    setIsMuted(muted)
+    if (isTauri()) {
+      invoke('vlc_set_volume', { volume: Math.round(val * 100) }).catch(() => {})
+      invoke('vlc_set_mute', { muted }).catch(() => {})
+    }
+  }, [])
+
+  const toggleMute = useCallback(() => {
+    const nextMuted = !isMuted
+    setIsMuted(nextMuted)
+    if (isTauri()) {
+      invoke('vlc_set_mute', { muted: nextMuted }).catch(() => {})
+      if (!nextMuted && volume === 0) {
+        setVolume(0.5)
+        invoke('vlc_set_volume', { volume: 50 }).catch(() => {})
+      }
+    }
+  }, [isMuted, volume])
+
+  const selectAudioTrack = useCallback((trackId) => {
+    setSelectedAudioTrackId(trackId)
+    if (isTauri()) {
+      invoke('vlc_set_audio_track', { trackId }).catch(() => {})
+    }
+  }, [])
+
+  const selectSubtitleTrack = useCallback((trackId) => {
+    setSelectedVlcSubId(trackId)
+    if (isTauri()) {
+      invoke('vlc_set_subtitle_track', { trackId }).catch(() => {})
+    }
+  }, [])
+
+  const loadExternalSubtitle = useCallback((content, extension) => {
+    if (isTauri()) {
+      return invoke('vlc_load_subtitle_content', { content, extension })
+    }
+    return Promise.resolve()
+  }, [])
+
+  const setSubtitleDelayMs = useCallback((delayMs) => {
+    if (isTauri()) {
+      invoke('vlc_set_subtitle_delay', { delayMs }).catch(() => {})
+    }
+  }, [])
+
+  return {
+    isPlaying,
+    isBuffering,
+    currentTime,
+    duration,
+    currentTimeRef,
+    durationRef,
+    volume,
+    isMuted,
+    isFullscreen,
+    controlsVisible,
+    hasPlaybackError,
+    vlcErrorMessage,
+    isReconnecting,
+    vlcAudioTracks,
+    vlcSubtitleTracks,
+    selectedAudioTrackId,
+    selectedVlcSubId,
+    setSelectedVlcSubId,
+    handleMouseMove,
+    togglePlay,
+    toggleFullscreen,
+    handleSeek,
+    skipTime,
+    handleVolumeChange,
+    toggleMute,
+    selectAudioTrack,
+    selectSubtitleTrack,
+    loadExternalSubtitle,
+    setSubtitleDelayMs,
+  }
+}

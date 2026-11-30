@@ -79,3 +79,37 @@ pub struct MetadataStatusResponse {
     pub status: String,
     pub configured: bool,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TmdbTitleMatch {
+    pub tmdb_id: i64,
+    pub title: String,
+    #[serde(default)]
+    pub original_title: Option<String>,
+    pub media_type: String,
+    #[serde(default)]
+    pub year: Option<String>,
+    #[serde(default)]
+    pub release_date: Option<String>,
+    #[serde(default)]
+    pub poster_url: Option<String>,
+    #[serde(default)]
+    pub backdrop_url: Option<String>,
+    #[serde(default)]
+    pub overview: Option<String>,
+    #[serde(default)]
+    pub rating: Option<f64>,
+    #[serde(default)]
+    pub vote_count: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TmdbTitleSearchResponse {
+    pub query: String,
+    #[serde(default)]
+    pub results: Vec<TmdbTitleMatch>,
+    #[serde(default = "default_page")]
+    pub page: i64,
+    #[serde(default = "default_page")]
+    pub total_pages: i64,
+}
