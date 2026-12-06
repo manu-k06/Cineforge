@@ -1,0 +1,19 @@
+/* Copyright (C) 2017-2026 Smart code 203358507 — Adapted for Cineforge theme */
+
+:root {
+  --stremio-bg-primary: #07080b;
+  --stremio-bg-secondary: #0c0e13;
+  --stremio-surface-bg: rgba(255, 255, 255, 0.06);
+  --stremio-surface-hover: rgba(255, 255, 255, 0.11);
+  --stremio-overlay-bg: rgba(11, 13, 19, 0.84);
+  --stremio-modal-bg: rgba(13, 16, 23, 0.96);
+  --stremio-fg-primary: #f5f5f2;
+  --stremio-fg-secondary: rgba(245, 245, 242, 0.72);
+  --stremio-fg-tertiary: rgba(245, 245, 242, 0.48);
+  --stremio-accent: #9f3038;
+  --stremio-accent-hover: #b43b43;
+  --stremio-accent-fg: #ffffff;
+  --stremio-border-radius: 0.75rem;
+  --stremio-ease: cubic-bezier(0.23, 1, 0.32, 1);
+  --stremio-ease-spring: cubic-bezier(0.33, 1, 0.68, 1);
+}

@@ -32,6 +32,7 @@ export function useVlcPlayer({
   const [vlcSubtitleTracks, setVlcSubtitleTracks] = useState([])
   const [selectedAudioTrackId, setSelectedAudioTrackId] = useState(null)
   const [selectedVlcSubId, setSelectedVlcSubId] = useState(-1)
+  const [displayMode, setDisplayMode] = useState('fit') // 'fit' | 'fill' | 'stretch'
 
   const currentTimeRef = useRef(0)
   const durationRef = useRef(0)
@@ -105,19 +106,6 @@ export function useVlcPlayer({
 
   const toggleFullscreen = useCallback(() => {
     setFullscreenState(!isFullscreenRef.current)
-  }, [setFullscreenState])
-
-  // Escape exits fullscreen; cleanup only removes the keyboard listener
-  useEffect(() => {
-    const handleKey = (e) => {
-      if (e.key === 'Escape' && isFullscreenRef.current) {
-        setFullscreenState(false)
-      }
-    }
-    window.addEventListener('keydown', handleKey)
-    return () => {
-      window.removeEventListener('keydown', handleKey)
-    }
   }, [setFullscreenState])
 
   // Sync React fullscreen state with OS window on mount & resize (e.g. OS un-fullscreen)
@@ -297,18 +285,29 @@ export function useVlcPlayer({
     if (!isTauri() || !videoViewportRef.current) return
     const rect = videoViewportRef.current.getBoundingClientRect()
     const dpr = window.devicePixelRatio || 1
+    const width = Math.max(1, Math.round(rect.width * dpr))
+    const height = Math.max(1, Math.round(rect.height * dpr))
+    const clipTop = Math.max(0, Math.min(height, Math.round((0 - rect.top) * dpr)))
+    const clipBottom = Math.max(
+      clipTop,
+      Math.min(height, Math.round((window.innerHeight - rect.top) * dpr))
+    )
+    const isInViewport = rect.bottom > 0 && rect.top < window.innerHeight && clipBottom > clipTop
     const shouldShow =
       !hasPlaybackError &&
       !isReconnecting &&
       Boolean(streamUrl) &&
       rect.width > 2 &&
-      rect.height > 2
+      rect.height > 2 &&
+      isInViewport
     const next = {
       x: Math.round(rect.left * dpr),
       y: Math.round(rect.top * dpr),
-      width: Math.max(1, Math.round(rect.width * dpr)),
-      height: Math.max(1, Math.round(rect.height * dpr)),
+      width,
+      height,
       visible: shouldShow,
+      clipTop,
+      clipBottom,
     }
     const prev = lastVlcBoundsRef.current
     if (
@@ -317,27 +316,54 @@ export function useVlcPlayer({
       prev.y === next.y &&
       prev.width === next.width &&
       prev.height === next.height &&
-      prev.visible === next.visible
+      prev.visible === next.visible &&
+      prev.clipTop === next.clipTop &&
+      prev.clipBottom === next.clipBottom
     ) {
       return
     }
     lastVlcBoundsRef.current = next
     invoke('vlc_set_bounds', next).catch(() => {})
-  }, [hasPlaybackError, isReconnecting, streamUrl, videoViewportRef])
+    if (displayMode !== 'fit') {
+      invoke('vlc_set_display_mode', {
+        mode: displayMode,
+        viewportWidth: next.width,
+        viewportHeight: next.height,
+      }).catch(() => {})
+    }
+  }, [hasPlaybackError, isReconnecting, streamUrl, videoViewportRef, displayMode])
+
+  useEffect(() => {
+    if (!isTauri() || !videoViewportRef.current) return
+    const rect = videoViewportRef.current.getBoundingClientRect()
+    const dpr = window.devicePixelRatio || 1
+    invoke('vlc_set_display_mode', {
+      mode: displayMode,
+      viewportWidth: Math.max(1, Math.round(rect.width * dpr)),
+      viewportHeight: Math.max(1, Math.round(rect.height * dpr)),
+    }).catch(() => {})
+  }, [displayMode, streamUrl, videoViewportRef])
 
   useEffect(() => {
     syncVlcBounds()
     const raf = requestAnimationFrame(syncVlcBounds)
+    let scrollRaf = 0
+    const handleScroll = () => {
+      syncVlcBounds()
+      if (scrollRaf) cancelAnimationFrame(scrollRaf)
+      scrollRaf = requestAnimationFrame(syncVlcBounds)
+    }
     const el = videoViewportRef.current
     const ro = el && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncVlcBounds) : null
     if (ro && el) ro.observe(el)
     window.addEventListener('resize', syncVlcBounds)
-    window.addEventListener('scroll', syncVlcBounds, true)
+    window.addEventListener('scroll', handleScroll, true)
     return () => {
       cancelAnimationFrame(raf)
+      if (scrollRaf) cancelAnimationFrame(scrollRaf)
       if (ro) ro.disconnect()
       window.removeEventListener('resize', syncVlcBounds)
-      window.removeEventListener('scroll', syncVlcBounds, true)
+      window.removeEventListener('scroll', handleScroll, true)
     }
   }, [syncVlcBounds, isFullscreen, isSubtitleMenuOpen, videoViewportRef])
 
@@ -373,6 +399,7 @@ export function useVlcPlayer({
   const skipTime = useCallback(
     (seconds) => {
       const target = Math.max(0, Math.min(durationRef.current || 0, currentTimeRef.current + seconds))
+      currentTimeRef.current = target
       setCurrentTime(target)
       if (isTauri()) {
         invoke('vlc_seek', { timeMs: Math.round(target * 1000) }).catch(() => {})
@@ -380,6 +407,44 @@ export function useVlcPlayer({
     },
     []
   )
+
+  // Watch screen keyboard shortcuts; cleaned up on unmount
+  useEffect(() => {
+    const isEditableTarget = (target) => {
+      if (!(target instanceof Element)) return false
+      const tag = target.tagName
+      if (tag === 'TEXTAREA' || tag === 'SELECT') return true
+      if (tag === 'INPUT') {
+        const type = (target.getAttribute('type') || 'text').toLowerCase()
+        return !['range', 'button', 'submit', 'reset', 'checkbox', 'radio'].includes(type)
+      }
+      return Boolean(target.isContentEditable || target.closest('[contenteditable="true"]'))
+    }
+
+    const handleKeyDown = (e) => {
+      if (e.defaultPrevented || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return
+      if (isEditableTarget(e.target)) return
+
+      if (e.code === 'Space' || e.key === ' ') {
+        e.preventDefault()
+        togglePlay()
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault()
+        skipTime(-10)
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault()
+        skipTime(10)
+      } else if (e.key === 'Escape' && isFullscreenRef.current) {
+        e.preventDefault()
+        setFullscreenState(false)
+      }
+    }
+
+    window.addEventListener('keydown', handleKeyDown)
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [togglePlay, skipTime, setFullscreenState])
 
   const handleVolumeChange = useCallback((e) => {
     const val = parseFloat(e.target.value)
@@ -450,6 +515,8 @@ export function useVlcPlayer({
     selectedAudioTrackId,
     selectedVlcSubId,
     setSelectedVlcSubId,
+    displayMode,
+    setDisplayMode,
     handleMouseMove,
     togglePlay,
     toggleFullscreen,

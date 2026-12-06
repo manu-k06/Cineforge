@@ -1,5 +1,6 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react'
+﻿import React, { useState, useRef, useEffect, useCallback } from 'react'
 import { useVlcPlayer } from '../hooks/useVlcPlayer'
+import playerStyles from '../stremio-ui/Player/Player.module.css'
 import {
   ArrowLeft,
   Play,
@@ -11,42 +12,53 @@ import {
   VolumeX,
   Maximize,
   Minimize,
-  Tv,
   Download,
-  Copy,
   Check,
-  HardDrive,
-  Film,
   AlertCircle,
-  Layers,
-  Star,
-  Calendar,
-  Globe,
-  Tag,
-  User,
-  ExternalLink,
-  ChevronLeft,
-  ChevronRight,
-  ThumbsUp,
-  MessageSquare,
-  Sparkles,
   Captions,
   CaptionsOff,
-  Bookmark,
-  BookmarkCheck,
-  Plus,
   RefreshCw,
   Loader2,
+  AudioLines,
+  Scaling,
+  MoreHorizontal,
+  Upload,
 } from 'lucide-react'
 import { formatBytes, parseMovieMetadata } from '../utils/helpers'
-import { getMovieMetadata, getSubtitleTracks, getTrendingMovies } from '../services/api'
+import { getTitleDetailsMetadata, getSubtitleTracks, getTrendingMovies } from '../services/api'
 import { useWatchHistory } from '../context/WatchHistoryContext'
+
+function validateLocalSubtitle(fileName, content) {
+  const lower = String(fileName || '').toLowerCase()
+  const ext = lower.endsWith('.vtt') ? 'vtt' : lower.endsWith('.srt') ? 'srt' : null
+  if (!ext) {
+    return { valid: false, error: 'Unsupported file type. Please choose a .srt or .vtt file.' }
+  }
+  const text = String(content || '').replace(/^\uFEFF/, '').trim()
+  if (!text) {
+    return { valid: false, error: 'The selected subtitle file is empty.' }
+  }
+  const hasValidCue =
+    ext === 'vtt'
+      ? /^WEBVTT\b/i.test(text) ||
+        /\d{1,2}:\d{2}(?::\d{2})?\.\d{3}\s*-->\s*\d{1,2}:\d{2}(?::\d{2})?\.\d{3}/.test(text)
+      : /\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}/.test(text)
+  if (!hasValidCue) {
+    return {
+      valid: false,
+      error: `Invalid ${ext.toUpperCase()} subtitle file. No valid subtitle cues were found.`,
+    }
+  }
+  return { valid: true, ext, text }
+}
 
 
 export default function WatchPage({
   delivery,
   candidate,
   group,
+  initialMetadata = null,
+  isPreparingStream = false,
   initialProgressSeconds = 0,
   onBack,
   onSwitchVersion,
@@ -66,20 +78,30 @@ export default function WatchPage({
     }
   }
 
-  const title = delivery.candidate_title || candidate?.title || delivery.file_name || 'Movie'
+  const title =
+    initialMetadata?.title ||
+    group?.metadata?.title ||
+    delivery?.candidate_title ||
+    candidate?.title ||
+    delivery?.file_name ||
+    'Movie'
   const meta = parseMovieMetadata(title, candidate?.display_text || candidate?.details || '')
 
-  const [tmdbData, setTmdbData] = useState(null)
+  const [tmdbData, setTmdbData] = useState(() => initialMetadata || group?.metadata || null)
   const [metadataError, setMetadataError] = useState(false)
+  const [logoFailed, setLogoFailed] = useState(false)
 
-  // Subtitle & Audio Menu state
+  // Player Menus state ('subtitle' | 'audio' | 'ratio' | 'more' | null)
   const [subtitleTracks, setSubtitleTracks] = useState([])
+  const [localSubtitles, setLocalSubtitles] = useState([])
   const [selectedTrackId, setSelectedTrackId] = useState(null)
-  const [isSubtitleMenuOpen, setIsSubtitleMenuOpen] = useState(false)
+  const [activeMenu, setActiveMenu] = useState(null)
   const [isLoadingSubtitles, setIsLoadingSubtitles] = useState(false)
   const [subtitleOffset, setSubtitleOffset] = useState(0)
-  const subtitleMenuRef = useRef(null)
-  const subtitleButtonRef = useRef(null)
+  const [subtitleUploadError, setSubtitleUploadError] = useState(null)
+  const popoverMenuRef = useRef(null)
+  const controlsRightRef = useRef(null)
+  const subtitleFileInputRef = useRef(null)
 
   const handleVideoEnded = useCallback(
     (dur) => {
@@ -89,7 +111,7 @@ export default function WatchPage({
         year: meta.year || tmdbData?.year,
         poster_url: tmdbData?.poster_url || null,
         backdrop_url: tmdbData?.backdrop_url || null,
-        stream_url: delivery.stream_url,
+        stream_url: delivery?.stream_url,
         candidate_title: candidate?.title || delivery?.candidate_title,
         candidate_id: candidate?.candidate_id || delivery?.candidate_id,
         source_bot: candidate?.source_bot || delivery?.source_bot,
@@ -123,6 +145,8 @@ export default function WatchPage({
     selectedAudioTrackId,
     selectedVlcSubId,
     setSelectedVlcSubId,
+    displayMode,
+    setDisplayMode,
     handleMouseMove,
     togglePlay,
     toggleFullscreen,
@@ -142,7 +166,7 @@ export default function WatchPage({
     onReconnectStream,
     onVideoEnded: handleVideoEnded,
     videoViewportRef,
-    isSubtitleMenuOpen,
+    isSubtitleMenuOpen: Boolean(activeMenu),
   })
 
   // Periodic interval progress saving (every 10s during active playback)
@@ -158,7 +182,7 @@ export default function WatchPage({
         year: meta.year || tmdbData?.year,
         poster_url: tmdbData?.poster_url || null,
         backdrop_url: tmdbData?.backdrop_url || null,
-        stream_url: delivery.stream_url,
+        stream_url: delivery?.stream_url,
         candidate_title: candidate?.title || delivery?.candidate_title,
         candidate_id: candidate?.candidate_id || delivery?.candidate_id,
         source_bot: candidate?.source_bot || delivery?.source_bot,
@@ -185,7 +209,7 @@ export default function WatchPage({
           year: meta.year || tmdbData?.year,
           poster_url: tmdbData?.poster_url || null,
           backdrop_url: tmdbData?.backdrop_url || null,
-          stream_url: delivery.stream_url,
+          stream_url: delivery?.stream_url,
           candidate_title: candidate?.title || delivery?.candidate_title,
           candidate_id: candidate?.candidate_id || delivery?.candidate_id,
           source_bot: candidate?.source_bot || delivery?.source_bot,
@@ -202,10 +226,22 @@ export default function WatchPage({
 
   const loadMovieMetadata = useCallback(() => {
     setMetadataError(false)
-    getMovieMetadata(meta.cleanTitle, meta.year)
+    getTitleDetailsMetadata({
+      title: meta.cleanTitle,
+      year: meta.year || initialMetadata?.year || group?.metadata?.year || null,
+      imdb_id: initialMetadata?.imdb_id || group?.metadata?.imdb_id || null,
+      tmdb_id: initialMetadata?.tmdb_id || group?.metadata?.tmdb_id || null,
+      media_type: initialMetadata?.media_type || group?.metadata?.media_type || 'movie',
+    })
       .then((data) => {
         if (data && data.source !== 'fallback') {
-          setTmdbData(data)
+          setTmdbData((prev) => ({
+            ...(prev || {}),
+            ...data,
+            logo_url: data.logo_url || prev?.logo_url || initialMetadata?.logo_url || null,
+            backdrop_url: data.backdrop_url || prev?.backdrop_url || initialMetadata?.backdrop_url || null,
+            poster_url: data.poster_url || prev?.poster_url || initialMetadata?.poster_url || null,
+          }))
           setMetadataError(false)
         } else {
           setMetadataError(true)
@@ -214,7 +250,7 @@ export default function WatchPage({
       .catch(() => {
         setMetadataError(true)
       })
-  }, [meta.cleanTitle, meta.year])
+  }, [meta.cleanTitle, meta.year, initialMetadata, group])
 
   useEffect(() => {
     loadMovieMetadata()
@@ -246,9 +282,9 @@ export default function WatchPage({
 
   // Fetch available subtitle tracks
   useEffect(() => {
-    if (!delivery.stream_url && !meta.cleanTitle) return
+    if (!delivery?.stream_url && !meta.cleanTitle) return
     setIsLoadingSubtitles(true)
-    getSubtitleTracks(meta.cleanTitle, meta.year, tmdbData?.imdb_id, delivery.stream_url)
+    getSubtitleTracks(meta.cleanTitle, meta.year, tmdbData?.imdb_id, delivery?.stream_url || '')
       .then((res) => {
         const tracks = res?.tracks || []
         setSubtitleTracks(tracks)
@@ -266,24 +302,65 @@ export default function WatchPage({
       .finally(() => {
         setIsLoadingSubtitles(false)
       })
-  }, [delivery.stream_url, meta.cleanTitle, meta.year, tmdbData?.imdb_id])
+  }, [delivery?.stream_url, meta.cleanTitle, meta.year, tmdbData?.imdb_id])
 
-  // Close subtitle menu on outside click
+  // Close active player menu on outside click or Escape
   useEffect(() => {
+    if (!activeMenu) return
     const handleClickOutside = (e) => {
-      const inPanel = subtitleMenuRef.current && subtitleMenuRef.current.contains(e.target)
-      const inBtn = subtitleButtonRef.current && subtitleButtonRef.current.contains(e.target)
-      if (!inPanel && !inBtn) {
-        setIsSubtitleMenuOpen(false)
+      const inPanel = popoverMenuRef.current && popoverMenuRef.current.contains(e.target)
+      const inTriggers = controlsRightRef.current && controlsRightRef.current.contains(e.target)
+      if (!inPanel && !inTriggers) {
+        setActiveMenu(null)
       }
     }
-    if (isSubtitleMenuOpen) {
-      document.addEventListener('mousedown', handleClickOutside)
+    const handleEscape = (e) => {
+      if (e.key === 'Escape') {
+        setActiveMenu(null)
+      }
     }
+    document.addEventListener('mousedown', handleClickOutside)
+    document.addEventListener('keydown', handleEscape)
     return () => {
       document.removeEventListener('mousedown', handleClickOutside)
+      document.removeEventListener('keydown', handleEscape)
     }
-  }, [isSubtitleMenuOpen])
+  }, [activeMenu])
+
+  const handleSubtitleFileSelect = async (e) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    setSubtitleUploadError(null)
+
+    if (file.size > 5 * 1024 * 1024) {
+      setSubtitleUploadError('Subtitle file is too large (max 5 MB).')
+      return
+    }
+
+    try {
+      const text = await file.text()
+      const parsed = validateLocalSubtitle(file.name, text)
+      if (!parsed.valid) {
+        setSubtitleUploadError(parsed.error)
+        return
+      }
+      const trackId = `local-${Date.now()}`
+      const localTrack = {
+        id: trackId,
+        label: file.name,
+        provider: 'local',
+        ext: parsed.ext,
+        content: parsed.text,
+      }
+      setLocalSubtitles((prev) => [localTrack, ...prev])
+      setSelectedVlcSubId(-1)
+      setSelectedTrackId(trackId)
+      await loadExternalSubtitle(parsed.text, parsed.ext)
+    } catch {
+      setSubtitleUploadError('Could not load the selected subtitle file.')
+    }
+  }
 
   const handleOffsetChange = (delta) => {
     const newOffset = Math.round((subtitleOffset + delta) * 10) / 10
@@ -334,7 +411,12 @@ export default function WatchPage({
   const directors = tmdbData?.directors?.length > 0 ? tmdbData.directors.join(', ') : ''
   const genres = tmdbData?.genres?.length > 0 ? tmdbData.genres : []
   const rating = tmdbData?.rating && Number(tmdbData.rating) > 0 ? Number(tmdbData.rating).toFixed(1) : null
-  const backdropUrl = tmdbData?.backdrop_url || null
+  const backdropUrl = tmdbData?.backdrop_url || initialMetadata?.backdrop_url || initialMetadata?.poster_url || null
+  const logoUrl = tmdbData?.logo_url || initialMetadata?.logo_url || group?.metadata?.logo_url || null
+
+  useEffect(() => {
+    setLogoFailed(false)
+  }, [logoUrl])
   const castList =
     tmdbData?.cast?.length > 0
       ? tmdbData.cast.map((c) => ({
@@ -344,7 +426,7 @@ export default function WatchPage({
         }))
       : []
 
-  const effectiveDownloadUrl = delivery.download_url || `${delivery.stream_url}&d=true`
+  const effectiveDownloadUrl = delivery?.download_url || (delivery?.stream_url ? `${delivery.stream_url}&d=true` : '')
 
   const formatTime = (secs) => {
     if (isNaN(secs) || secs < 0) return '00:00'
@@ -358,104 +440,102 @@ export default function WatchPage({
   }
 
   const versions = group?.candidates || []
+  const releaseYear = tmdbData?.year || meta.year || null
+  const availableLanguages = Array.from(
+    new Set(
+      [
+        ...vlcAudioTracks.map((t) => t?.name).filter((n) => n && !/disable/i.test(n)),
+        candidate?.language,
+        ...versions.map((v) => v?.language),
+      ].filter(Boolean)
+    )
+  )
   const progressPercent = duration > 0 ? (currentTime / duration) * 100 : 0
 
+  const toggleMenu = (menuName) => {
+    setActiveMenu((prev) => (prev === menuName ? null : menuName))
+  }
+  const showChrome = controlsVisible || Boolean(activeMenu) || isPreparingStream
+  const allExternalSubtitles = [...localSubtitles, ...subtitleTracks]
+  const hasActiveSubtitle = Boolean(selectedTrackId) || selectedVlcSubId > 0
+
   return (
-    <div className="streamvibe-watch-container" style={{ position: 'relative' }}>
-      {/* TMDb Ambient Backdrop Banner */}
-      {backdropUrl && (
-        <div
-          style={{
-            position: 'absolute',
-            top: 0,
-            left: 0,
-            right: 0,
-            height: '520px',
-            backgroundImage: `url(${backdropUrl})`,
-            backgroundSize: 'cover',
-            backgroundPosition: 'center top',
-            opacity: 0.18,
-            filter: 'blur(20px)',
-            pointerEvents: 'none',
-            zIndex: 0,
-            maskImage: 'linear-gradient(to bottom, rgba(0,0,0,1) 0%, rgba(0,0,0,0) 100%)',
-            WebkitMaskImage: 'linear-gradient(to bottom, rgba(0,0,0,1) 0%, rgba(0,0,0,0) 100%)',
-          }}
-        />
-      )}
-
-      {/* Top Header & Breadcrumbs */}
-      <div className="watch-nav-header" style={{ position: 'relative', zIndex: 1 }}>
-        <button className="btn btn-secondary btn-back-ott" onClick={onBack}>
-          <ArrowLeft size={18} />
-          <span>Back to Browse</span>
-        </button>
-
-        <div className="watch-breadcrumbs-ott">
-          <span className="crumb-link" onClick={onBack}>Movies & Shows</span>
-          <span className="crumb-sep">/</span>
-          <span className="crumb-active">{meta.cleanTitle}</span>
-          {meta.year && <span className="crumb-year">({meta.year})</span>}
-        </div>
-
-        <button
-          className={`btn ${isInWatchlist(meta.cleanTitle || candidate?.title || delivery?.candidate_title) ? 'btn-watchlist-active' : 'btn-secondary'} btn-watchlist-top`}
-          onClick={() => {
-            toggleWatchlist({
-              title: meta.cleanTitle || candidate?.title || delivery?.candidate_title,
-              clean_title: meta.cleanTitle,
-              year: meta.year || tmdbData?.year,
-              rating: rating,
-              poster_url: tmdbData?.poster_url || null,
-              backdrop_url: tmdbData?.backdrop_url || null,
-              overview: synopsis,
-              genres: genres,
-            })
-          }}
-          style={{ marginLeft: 'auto', gap: '8px', padding: '9px 16px', fontSize: '13px', borderRadius: 'var(--radius-md)' }}
-          title={isInWatchlist(meta.cleanTitle || candidate?.title || delivery?.candidate_title) ? 'Saved in My List' : 'Add to My List'}
-        >
-          {isInWatchlist(meta.cleanTitle || candidate?.title || delivery?.candidate_title) ? (
-            <>
-              <BookmarkCheck size={16} className="text-primary" />
-              <span>In My List</span>
-            </>
-          ) : (
-            <>
-              <Plus size={16} />
-              <span>Add to My List</span>
-            </>
-          )}
-        </button>
-      </div>
-
-      {/* STREAMVIBE CUSTOM THEATER PLAYER (EMBEDDED LIBVLC) */}
+    <div className={`streamvibe-watch-container watch-screen-root ${isFullscreen ? 'is-fullscreen' : ''}`}>
+      {/* STREMIO-ADAPTED IMMERSIVE PLAYER OVERLAY (EMBEDDED LIBVLC) */}
       <div
         ref={playerContainerRef}
-        className={`streamvibe-player-box ${isFullscreen ? 'fullscreen-mode' : ''}`}
+        className={`${playerStyles['player-container']} ${isFullscreen ? playerStyles['fullscreen'] : ''}`}
         onMouseMove={handleMouseMove}
-        onMouseLeave={() => isPlaying && setControlsVisible(false)}
       >
-        {/* Ambient Red Glow */}
-        <div className="player-ambient-glow" />
+        {/* Top Overlay Bar: Back + Title + Year on left, Fullscreen on right */}
+        <div className={`${playerStyles['nav-bar-layer']} ${showChrome ? '' : playerStyles['hidden']}`}>
+          <div className={playerStyles['nav-left']}>
+            <button type="button" className={playerStyles['control-bar-button']} onClick={onBack} title="Back">
+              <ArrowLeft size={20} />
+            </button>
+            <span className={playerStyles['nav-title']}>{tmdbData?.title || meta.cleanTitle}</span>
+            {(tmdbData?.year || meta.year) && (
+              <span className="player-top-year">({tmdbData?.year || meta.year})</span>
+            )}
+          </div>
+          <button
+            type="button"
+            className={playerStyles['control-bar-button']}
+            onClick={toggleFullscreen}
+            title={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
+          >
+            {isFullscreen ? <Minimize size={20} /> : <Maximize size={20} />}
+          </button>
+        </div>
 
         {/* Native Win32 LibVLC Child HWND Viewport */}
         <div
           ref={videoViewportRef}
-          className="libvlc-video-viewport"
-          onClick={togglePlay}
+          className={playerStyles['video-viewport']}
+          onClick={() => {
+            if (activeMenu) {
+              setActiveMenu(null)
+              return
+            }
+            togglePlay()
+          }}
           onDoubleClick={toggleFullscreen}
         >
-          {isBuffering && !hasPlaybackError && !isReconnecting && (
-            <div className="center-play-button-overlay" style={{ pointerEvents: 'none', background: 'transparent' }}>
-              <Loader2 size={42} className="animate-spin text-primary" />
-            </div>
+          {(isPreparingStream || isBuffering) && !hasPlaybackError && !isReconnecting && (
+            <>
+              {isPreparingStream && (
+                <div className={playerStyles['background-layer']}>
+                  {backdropUrl && (
+                    <img src={backdropUrl} alt="" className={playerStyles['background-image']} />
+                  )}
+                  <div className={playerStyles['background-scrim']} />
+                </div>
+              )}
+              <div className={playerStyles['buffering-layer']}>
+                {logoUrl && !logoFailed ? (
+                  <img
+                    src={logoUrl}
+                    alt={tmdbData?.title || meta.cleanTitle}
+                    className={playerStyles['buffering-logo']}
+                    onError={() => setLogoFailed(true)}
+                  />
+                ) : (
+                  <span className={playerStyles['buffering-title']}>
+                    {tmdbData?.title || meta.cleanTitle}
+                  </span>
+                )}
+                <div className={playerStyles['buffering-bar']} aria-hidden="true" />
+                <span className={playerStyles['buffering-label']}>
+                  {isPreparingStream ? 'Preparing playback...' : 'Buffering...'}
+                </span>
+              </div>
+            </>
           )}
         </div>
 
-        {/* Custom StreamVibe Controls Bar */}
-        <div className={`streamvibe-controls-bar ${controlsVisible ? 'visible' : 'hidden'}`}>
-          {/* StreamVibe Red Scrub Progress Bar */}
+        {/* Stremio-inspired Bottom Control Bar */}
+        <div className={`${playerStyles['control-bar-layer']} ${controlsVisible || activeMenu ? '' : playerStyles['hidden']}`}>
+          {/* Cineforge Red Scrub Progress Bar */}
           <div className="scrub-container">
             <input
               type="range"
@@ -464,30 +544,55 @@ export default function WatchPage({
               max={duration || 100}
               value={currentTime}
               onChange={handleSeek}
+              aria-label="Seek playback"
               style={{
-                background: `linear-gradient(to right, #E50000 ${progressPercent}%, rgba(255,255,255,0.2) ${progressPercent}%)`,
+                background: `linear-gradient(to right, #E50914 ${progressPercent}%, rgba(255,255,255,0.22) ${progressPercent}%)`,
               }}
             />
           </div>
 
           {/* Bottom Controls Row */}
-          <div className="controls-row">
-            {/* Left Controls: Play, Skip, Volume, Timestamps */}
-            <div className="controls-left">
-              <button className="ctrl-btn" onClick={togglePlay} title={isPlaying ? 'Pause' : 'Play'}>
-                {isPlaying ? <Pause size={20} fill="#FFFFFF" /> : <Play size={20} fill="#FFFFFF" />}
+          <div className={playerStyles['cinema-bottom-row']}>
+            {/* Left Controls: Play/Pause, Seek Back/Forward, Volume, Time */}
+            <div className={playerStyles['cinema-left-controls']}>
+              <button
+                type="button"
+                className={`${playerStyles['cinema-icon-btn']} ${playerStyles['cinema-play-btn']}`}
+                onClick={togglePlay}
+                title={isPlaying ? 'Pause' : 'Play'}
+                aria-label={isPlaying ? 'Pause' : 'Play'}
+              >
+                {isPlaying ? <Pause size={20} fill="currentColor" /> : <Play size={20} fill="currentColor" />}
               </button>
 
-              <button className="ctrl-btn" onClick={() => skipTime(-10)} title="Rewind 10s">
+              <button
+                type="button"
+                className={playerStyles['cinema-icon-btn']}
+                onClick={() => skipTime(-10)}
+                title="Seek backward 10s"
+                aria-label="Seek backward 10 seconds"
+              >
                 <RotateCcw size={18} />
               </button>
 
-              <button className="ctrl-btn" onClick={() => skipTime(10)} title="Forward 10s">
+              <button
+                type="button"
+                className={playerStyles['cinema-icon-btn']}
+                onClick={() => skipTime(10)}
+                title="Seek forward 10s"
+                aria-label="Seek forward 10 seconds"
+              >
                 <RotateCw size={18} />
               </button>
 
-              <div className="volume-group">
-                <button className="ctrl-btn" onClick={toggleMute} title={isMuted ? 'Unmute' : 'Mute'}>
+              <div className={playerStyles['cinema-volume-group']}>
+                <button
+                  type="button"
+                  className={playerStyles['cinema-icon-btn']}
+                  onClick={toggleMute}
+                  title={isMuted ? 'Unmute' : 'Mute'}
+                  aria-label={isMuted ? 'Unmute' : 'Mute'}
+                >
                   {isMuted || volume === 0 ? <VolumeX size={18} /> : volume < 0.5 ? <Volume1 size={18} /> : <Volume2 size={18} />}
                 </button>
                 <input
@@ -498,237 +603,322 @@ export default function WatchPage({
                   step="0.05"
                   value={isMuted ? 0 : volume}
                   onChange={handleVolumeChange}
+                  aria-label="Volume"
                   style={{
-                    background: `linear-gradient(to right, #E50000 ${(isMuted ? 0 : volume) * 100}%, rgba(255,255,255,0.2) ${(isMuted ? 0 : volume) * 100}%)`,
+                    background: `linear-gradient(to right, #E50914 ${(isMuted ? 0 : volume) * 100}%, rgba(255,255,255,0.22) ${(isMuted ? 0 : volume) * 100}%)`,
                   }}
                 />
               </div>
 
-              <div className="time-display">
-                <span className="time-current">{formatTime(currentTime)}</span>
-                <span className="time-sep">/</span>
-                <span className="time-duration">{formatTime(duration)}</span>
+              <div className={playerStyles['cinema-time-display']}>
+                <span className={playerStyles['cinema-time-current']}>{formatTime(currentTime)}</span>
+                <span>/</span>
+                <span>{formatTime(duration)}</span>
               </div>
             </div>
 
-            {/* Right Controls: Quality, Audio & Subtitles, Fullscreen */}
-            <div className="controls-right">
-              <span className="badge badge-quality badge-ctrl">
-                {meta.resolution || '1080P'}
-              </span>
+            {/* Right Controls: Subtitle, Audio, Screen Ratio, More Options */}
+            <div className={playerStyles['cinema-right-controls']} ref={controlsRightRef}>
+              <button
+                type="button"
+                className={`${playerStyles['cinema-icon-btn']} ${hasActiveSubtitle || activeMenu === 'subtitle' ? playerStyles['is-active'] : ''}`}
+                onClick={() => toggleMenu('subtitle')}
+                title="Subtitles"
+                aria-label="Subtitles"
+                aria-expanded={activeMenu === 'subtitle'}
+              >
+                {hasActiveSubtitle ? <Captions size={19} /> : <CaptionsOff size={19} />}
+              </button>
 
-              <div className="subtitles-ctrl-wrapper" ref={subtitleButtonRef}>
-                <button
-                  className={`ctrl-btn ${selectedTrackId || selectedVlcSubId > 0 || isSubtitleMenuOpen ? 'active-red' : ''}`}
-                  onClick={() => setIsSubtitleMenuOpen(!isSubtitleMenuOpen)}
-                  title="Audio Tracks & Subtitles"
-                >
-                  {selectedTrackId || selectedVlcSubId > 0 ? <Captions size={19} /> : <CaptionsOff size={19} />}
-                </button>
-              </div>
+              <button
+                type="button"
+                className={`${playerStyles['cinema-icon-btn']} ${activeMenu === 'audio' ? playerStyles['is-active'] : ''}`}
+                onClick={() => toggleMenu('audio')}
+                title="Audio tracks"
+                aria-label="Audio tracks"
+                aria-expanded={activeMenu === 'audio'}
+              >
+                <AudioLines size={18} />
+              </button>
 
-              <button className="ctrl-btn" onClick={toggleFullscreen} title={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}>
-                {isFullscreen ? <Minimize size={20} /> : <Maximize size={20} />}
+              <button
+                type="button"
+                className={`${playerStyles['cinema-icon-btn']} ${activeMenu === 'ratio' ? playerStyles['is-active'] : ''}`}
+                onClick={() => toggleMenu('ratio')}
+                title="Screen ratio"
+                aria-label="Screen ratio"
+                aria-expanded={activeMenu === 'ratio'}
+              >
+                <Scaling size={18} />
+              </button>
+
+              <button
+                type="button"
+                className={`${playerStyles['cinema-icon-btn']} ${activeMenu === 'more' ? playerStyles['is-active'] : ''}`}
+                onClick={() => toggleMenu('more')}
+                title="More options"
+                aria-label="More options"
+                aria-expanded={activeMenu === 'more'}
+              >
+                <MoreHorizontal size={18} />
               </button>
             </div>
           </div>
         </div>
 
-        {/* Docked Audio Tracks & Subtitles Panel (positioned below LibVLC HWND so never occluded) */}
-        {isSubtitleMenuOpen && (
-          <div className="subtitles-docked-panel" ref={subtitleMenuRef}>
-            {/* Column 1: Audio Tracks */}
-            <div className="subtitles-docked-col">
-              <div className="subtitles-docked-col-title">
-                <Volume2 size={14} className="text-primary" />
-                <span>Audio</span>
-              </div>
-              <div className="subtitles-track-list">
-                {vlcAudioTracks.length === 0 ? (
-                  <div className="subtitles-loading-state">
-                    <span>No extra audio tracks available</span>
-                  </div>
-                ) : (
-                  vlcAudioTracks.map((trk, idx) => {
-                    const isSelected = selectedAudioTrackId === trk.id
-                    return (
-                      <button
-                        key={`aud-${trk.id}`}
-                        type="button"
-                        aria-pressed={isSelected}
-                        className={`subtitle-track-item ${isSelected ? 'active' : ''}`}
-                        onClick={() => selectAudioTrack(trk.id)}
-                      >
-                        <div className="track-info">
-                          <span className="track-label">{trk.name || `Audio ${idx + 1}`}</span>
-                          {isSelected && (
-                            <div className="track-tags">
-                              <span className="track-badge-source">Selected</span>
-                            </div>
-                          )}
-                        </div>
-                        {isSelected && <Check size={16} className="text-primary" />}
-                      </button>
-                    )
-                  })
-                )}
-              </div>
+        {/* Hidden local subtitle file input */}
+        <input
+          ref={subtitleFileInputRef}
+          type="file"
+          accept=".srt,.vtt"
+          onChange={handleSubtitleFileSelect}
+          style={{ display: 'none' }}
+        />
+
+        {/* Subtitle Menu Popover */}
+        {activeMenu === 'subtitle' && (
+          <div className={playerStyles['player-popover-menu']} ref={popoverMenuRef} role="dialog" aria-label="Subtitles">
+            <div className={playerStyles['popover-header']}>
+              <span className={playerStyles['popover-title']}>
+                <Captions size={15} />
+                <span>Subtitles</span>
+              </span>
+              <button
+                type="button"
+                className={playerStyles['popover-action-btn']}
+                onClick={() => subtitleFileInputRef.current?.click()}
+              >
+                <Upload size={13} />
+                <span>Upload subtitle</span>
+              </button>
             </div>
 
-            {/* Column 2: Subtitles */}
-            <div className="subtitles-docked-col">
-              <div className="subtitles-docked-col-title">
-                <Captions size={14} className="text-primary" />
-                <span>Subtitles</span>
+            {subtitleUploadError && (
+              <div className={playerStyles['popover-error']} role="alert">
+                {subtitleUploadError}
               </div>
-              <div className="subtitles-track-list">
-                <button
-                  type="button"
-                  aria-pressed={selectedTrackId === null && selectedVlcSubId <= 0}
-                  className={`subtitle-track-item ${selectedTrackId === null && selectedVlcSubId <= 0 ? 'active' : ''}`}
-                  onClick={() => {
-                    setSelectedTrackId(null)
-                    selectSubtitleTrack(-1)
-                  }}
-                >
-                  <div className="track-info">
-                    <span className="track-label">Off</span>
-                    {selectedTrackId === null && selectedVlcSubId <= 0 && (
-                      <div className="track-tags">
-                        <span className="track-badge-source">Selected</span>
-                      </div>
-                    )}
-                  </div>
-                  {selectedTrackId === null && selectedVlcSubId <= 0 && <Check size={16} className="text-primary" />}
-                </button>
+            )}
 
-                {vlcSubtitleTracks
-                  .filter((t) => t.id > 0)
-                  .map((trk, idx) => {
-                    const isSelected = selectedVlcSubId === trk.id && selectedTrackId === null
-                    return (
-                      <button
-                        key={`vsub-${trk.id}`}
-                        type="button"
-                        aria-pressed={isSelected}
-                        className={`subtitle-track-item ${isSelected ? 'active' : ''}`}
-                        onClick={() => {
-                          setSelectedTrackId(null)
-                          selectSubtitleTrack(trk.id)
-                        }}
-                      >
-                        <div className="track-info">
-                          <span className="track-label">{trk.name || `Subtitle ${idx + 1}`}</span>
-                          <div className="track-tags">
-                            <span className="track-badge-source">Embedded</span>
-                            {isSelected && <span className="track-badge-source">Selected</span>}
-                          </div>
-                        </div>
-                        {isSelected && <Check size={16} className="text-primary" />}
-                      </button>
-                    )
-                  })}
+            <div className={playerStyles['popover-body']}>
+              <button
+                type="button"
+                aria-pressed={selectedTrackId === null && selectedVlcSubId <= 0}
+                className={`${playerStyles['popover-option']} ${selectedTrackId === null && selectedVlcSubId <= 0 ? playerStyles['is-active'] : ''}`}
+                onClick={() => {
+                  setSelectedTrackId(null)
+                  selectSubtitleTrack(-1)
+                }}
+              >
+                <span className={playerStyles['popover-option-meta']}>
+                  <span className={playerStyles['popover-option-label']}>Off</span>
+                </span>
+                {selectedTrackId === null && selectedVlcSubId <= 0 && <Check size={15} />}
+              </button>
 
-                {isLoadingSubtitles && (
-                  <div className="subtitles-loading-state">
-                    <Loader2 size={14} className="animate-spin text-primary" />
-                    <span>Finding subtitles...</span>
-                  </div>
-                )}
-
-                {isLoadingVtt && (
-                  <div className="subtitles-loading-state">
-                    <Loader2 size={14} className="animate-spin text-primary" />
-                    <span>Loading subtitles...</span>
-                  </div>
-                )}
-
-                {subtitleTracks.map((track) => {
-                  const isSelected = selectedTrackId === track.id
-                  const providerBadge =
-                    track.provider === 'opensubtitles'
-                      ? 'OpenSubtitles'
-                      : track.provider === 'yify'
-                      ? 'Community'
-                      : 'External'
+              {vlcSubtitleTracks
+                .filter((t) => t.id > 0)
+                .map((trk, idx) => {
+                  const isSelected = selectedVlcSubId === trk.id && selectedTrackId === null
                   return (
                     <button
-                      key={track.id}
+                      key={`vsub-${trk.id}`}
                       type="button"
                       aria-pressed={isSelected}
-                      className={`subtitle-track-item ${isSelected ? 'active' : ''}`}
+                      className={`${playerStyles['popover-option']} ${isSelected ? playerStyles['is-active'] : ''}`}
                       onClick={() => {
-                        setSelectedVlcSubId(-1)
-                        setSelectedTrackId(track.id)
+                        setSelectedTrackId(null)
+                        selectSubtitleTrack(trk.id)
                       }}
                     >
-                      <div className="track-info">
-                        <span className="track-label">{track.label}</span>
-                        <div className="track-tags">
-                          <span className={`track-badge-source ${track.provider || track.type}`}>
-                            {providerBadge}
-                          </span>
-                          {isSelected && <span className="track-badge-source">Selected</span>}
-                        </div>
-                      </div>
-                      {isSelected && <Check size={16} className="text-primary" />}
+                      <span className={playerStyles['popover-option-meta']}>
+                        <span className={playerStyles['popover-option-label']}>{trk.name || `Subtitle ${idx + 1}`}</span>
+                        <span className={playerStyles['popover-badge']}>Embedded</span>
+                      </span>
+                      {isSelected && <Check size={15} />}
                     </button>
                   )
                 })}
-              </div>
+
+              {allExternalSubtitles.map((track) => {
+                const isSelected = selectedTrackId === track.id
+                const badgeLabel =
+                  track.provider === 'local'
+                    ? 'Local'
+                    : track.provider === 'opensubtitles'
+                      ? 'OpenSubtitles'
+                      : track.provider === 'yify'
+                        ? 'Community'
+                        : 'External'
+                return (
+                  <button
+                    key={track.id}
+                    type="button"
+                    aria-pressed={isSelected}
+                    className={`${playerStyles['popover-option']} ${isSelected ? playerStyles['is-active'] : ''}`}
+                    onClick={() => {
+                      setSubtitleUploadError(null)
+                      setSelectedVlcSubId(-1)
+                      setSelectedTrackId(track.id)
+                      if (track.content) {
+                        loadExternalSubtitle(track.content, track.ext || 'srt').catch(() => {
+                          setSubtitleUploadError('Could not load this subtitle track.')
+                        })
+                      }
+                    }}
+                  >
+                    <span className={playerStyles['popover-option-meta']}>
+                      <span className={playerStyles['popover-option-label']}>{track.label}</span>
+                      <span className={playerStyles['popover-badge']}>{badgeLabel}</span>
+                    </span>
+                    {isSelected && <Check size={15} />}
+                  </button>
+                )
+              })}
+
+              {(isLoadingSubtitles || isLoadingVtt) && (
+                <div className={playerStyles['popover-empty']}>
+                  <Loader2 size={14} className="animate-spin" />
+                  <span>{isLoadingVtt ? 'Loading subtitle...' : 'Finding subtitles...'}</span>
+                </div>
+              )}
             </div>
 
-            {/* Column 3: Subtitle Timing */}
-            <div className="subtitles-docked-col">
-              <div className="subtitles-docked-col-title">
-                <span>Subtitle Timing</span>
+            <div className={playerStyles['popover-footer-section']}>
+              <span style={{ fontSize: '0.78rem', color: 'rgba(255,255,255,0.68)' }}>
+                Timing ({subtitleOffset === 0 ? '0.0s' : `${subtitleOffset > 0 ? '+' : ''}${subtitleOffset.toFixed(1)}s`})
+              </span>
+              <div className={playerStyles['popover-timing-controls']}>
+                <button type="button" className={playerStyles['popover-timing-btn']} onClick={() => handleOffsetChange(-0.5)}>
+                  -0.5s
+                </button>
+                <button
+                  type="button"
+                  className={playerStyles['popover-timing-btn']}
+                  onClick={handleResetOffset}
+                  disabled={subtitleOffset === 0}
+                >
+                  Reset
+                </button>
+                <button type="button" className={playerStyles['popover-timing-btn']} onClick={() => handleOffsetChange(0.5)}>
+                  +0.5s
+                </button>
               </div>
-              <div className="subtitles-offset-section" style={{ borderTop: 'none', paddingTop: 0 }}>
-                <div className="offset-label-row">
-                  <span className="offset-title">Offset</span>
-                  <span className={`offset-value ${subtitleOffset !== 0 ? 'active' : ''}`}>
-                    {subtitleOffset === 0
-                      ? '0.0s'
-                      : `${subtitleOffset > 0 ? '+' : ''}${subtitleOffset.toFixed(1)}s`}
+            </div>
+          </div>
+        )}
+
+        {/* Separate Audio Menu Popover */}
+        {activeMenu === 'audio' && (
+          <div className={playerStyles['player-popover-menu']} ref={popoverMenuRef} role="dialog" aria-label="Audio tracks">
+            <div className={playerStyles['popover-header']}>
+              <span className={playerStyles['popover-title']}>
+                <AudioLines size={15} />
+                <span>Audio</span>
+              </span>
+            </div>
+            <div className={playerStyles['popover-body']}>
+              {vlcAudioTracks.length === 0 ? (
+                <div className={playerStyles['popover-empty']}>
+                  <span>{candidate?.language ? `${candidate.language} (Default)` : 'Default audio track'}</span>
+                </div>
+              ) : (
+                vlcAudioTracks.map((trk, idx) => {
+                  const isSelected = selectedAudioTrackId === trk.id
+                  return (
+                    <button
+                      key={`aud-${trk.id}`}
+                      type="button"
+                      aria-pressed={isSelected}
+                      className={`${playerStyles['popover-option']} ${isSelected ? playerStyles['is-active'] : ''}`}
+                      onClick={() => selectAudioTrack(trk.id)}
+                    >
+                      <span className={playerStyles['popover-option-meta']}>
+                        <span className={playerStyles['popover-option-label']}>{trk.name || `Audio ${idx + 1}`}</span>
+                      </span>
+                      {isSelected && <Check size={15} />}
+                    </button>
+                  )
+                })
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Screen Ratio Menu Popover */}
+        {activeMenu === 'ratio' && (
+          <div className={playerStyles['player-popover-menu']} ref={popoverMenuRef} role="dialog" aria-label="Screen ratio">
+            <div className={playerStyles['popover-header']}>
+              <span className={playerStyles['popover-title']}>
+                <Scaling size={15} />
+                <span>Screen Ratio</span>
+              </span>
+            </div>
+            <div className={playerStyles['popover-body']}>
+              {[
+                { id: 'fit', label: 'Fit' },
+                { id: 'fill', label: 'Fill' },
+                { id: 'stretch', label: 'Stretch' },
+                { id: 'original', label: 'Original' },
+              ].map((mode) => {
+                const isSelected = displayMode === mode.id
+                return (
+                  <button
+                    key={mode.id}
+                    type="button"
+                    aria-pressed={isSelected}
+                    className={`${playerStyles['popover-option']} ${isSelected ? playerStyles['is-active'] : ''}`}
+                    onClick={() => setDisplayMode(mode.id)}
+                  >
+                    <span className={playerStyles['popover-option-meta']}>
+                      <span className={playerStyles['popover-option-label']}>{mode.label}</span>
+                    </span>
+                    {isSelected && <Check size={15} />}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* More Options Menu Popover */}
+        {activeMenu === 'more' && (
+          <div className={playerStyles['player-popover-menu']} ref={popoverMenuRef} role="dialog" aria-label="More options">
+            <div className={playerStyles['popover-header']}>
+              <span className={playerStyles['popover-title']}>
+                <MoreHorizontal size={15} />
+                <span>More Options</span>
+              </span>
+            </div>
+            <div className={playerStyles['popover-body']}>
+              <div className={playerStyles['popover-info-row']}>
+                <span>Quality</span>
+                <strong>{candidate?.quality || meta.resolution || '1080P'}</strong>
+              </div>
+              {delivery?.file_size > 0 && (
+                <div className={playerStyles['popover-info-row']}>
+                  <span>File Size</span>
+                  <strong>{formatBytes(delivery.file_size)}</strong>
+                </div>
+              )}
+              {onReconnectStream && (
+                <button
+                  type="button"
+                  className={playerStyles['popover-option']}
+                  onClick={() => {
+                    setActiveMenu(null)
+                    onReconnectStream(
+                      candidate,
+                      group,
+                      currentTimeRef.current || currentTime || initialProgressSeconds
+                    )
+                  }}
+                >
+                  <span className={playerStyles['popover-option-meta']}>
+                    <RefreshCw size={14} />
+                    <span className={playerStyles['popover-option-label']}>Reconnect Stream</span>
                   </span>
-                </div>
-                <div className="offset-buttons-row">
-                  <button
-                    type="button"
-                    className="btn-offset"
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      handleOffsetChange(-0.5)
-                    }}
-                    title="Appear 0.5s earlier (-0.5s)"
-                  >
-                    -0.5s
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-offset btn-offset-reset"
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      handleResetOffset()
-                    }}
-                    disabled={subtitleOffset === 0}
-                    title="Reset offset to 0.0s"
-                  >
-                    Reset
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-offset"
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      handleOffsetChange(0.5)
-                    }}
-                    title="Appear 0.5s later (+0.5s)"
-                  >
-                    +0.5s
-                  </button>
-                </div>
-              </div>
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -757,19 +947,12 @@ export default function WatchPage({
                 <button
                   className="btn btn-primary"
                   onClick={async () => {
-                    setIsReconnecting(true)
-                    setHasPlaybackError(false)
                     try {
                       if (onReconnectStream) {
                         await onReconnectStream(candidate, group, currentTimeRef.current || currentTime || initialProgressSeconds)
-                      } else if (delivery?.stream_url && isTauri()) {
-                        await invoke('vlc_load', {
-                          url: delivery.stream_url,
-                          startTimeMs: Math.round((currentTimeRef.current || 0) * 1000),
-                        })
                       }
-                    } finally {
-                      setIsReconnecting(false)
+                    } catch {
+                      // Reconnect errors are surfaced via App state
                     }
                   }}
                   disabled={isReconnecting}
@@ -777,7 +960,7 @@ export default function WatchPage({
                   <RefreshCw size={16} className={isReconnecting ? 'animate-spin' : ''} />
                   <span>{isReconnecting ? 'Reconnecting Stream...' : 'Reconnect & Resume'}</span>
                 </button>
-                {delivery.file_size && delivery.file_size > 0 ? (
+                {delivery?.file_size && delivery.file_size > 0 ? (
                   <a
                     href={effectiveDownloadUrl}
                     target="_blank"
@@ -791,236 +974,6 @@ export default function WatchPage({
             </div>
           </div>
         )}
-      </div>
-
-      {/* 2-COLUMN MOVIE DETAILS SECTION */}
-      <div className="streamvibe-details-grid">
-        {/* Left Column: Description, Cast, Real Recommendations */}
-        <div className="details-left-pane">
-          {metadataError && !tmdbData && (
-            <div className="ott-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '16px' }}>
-              <span className="ott-description-text" style={{ margin: 0 }}>
-                Movie details couldn&apos;t be loaded.
-              </span>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={loadMovieMetadata}
-                style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}
-              >
-                <RefreshCw size={14} /> Retry
-              </button>
-            </div>
-          )}
-
-          {/* Description Section (only shown when real overview exists) */}
-          {synopsis && (
-            <div className="ott-card description-card">
-              <h3 className="ott-section-title">Description</h3>
-              <p className="ott-description-text">{synopsis}</p>
-            </div>
-          )}
-
-          {/* Cast Carousel Section (only shown when real cast exists) */}
-          {castList.length > 0 && (
-            <div className="ott-card cast-card">
-              <div className="ott-card-header">
-                <h3 className="ott-section-title">Cast</h3>
-                <div className="cast-nav-arrows">
-                  <button
-                    className="arrow-btn"
-                    title="Previous Cast"
-                    onClick={() => scrollCast('left')}
-                    type="button"
-                  >
-                    <ChevronLeft size={16} />
-                  </button>
-                  <button
-                    className="arrow-btn"
-                    title="Next Cast"
-                    onClick={() => scrollCast('right')}
-                    type="button"
-                  >
-                    <ChevronRight size={16} />
-                  </button>
-                </div>
-              </div>
-
-              <div className="cast-carousel" ref={castCarouselRef}>
-                {castList.map((actor, idx) => (
-                  <div key={idx} className="cast-member-card">
-                    {actor.img && (
-                      <div className="actor-img-box">
-                        <img src={actor.img} alt={actor.name} className="actor-img" />
-                      </div>
-                    )}
-                    <span className="actor-name">{actor.name}</span>
-                    {actor.role && <span className="actor-role">{actor.role}</span>}
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* More Like This (only shown when real TMDb recommendations exist) */}
-          {recommendedMovies.length > 0 && (
-            <div className="ott-card recommendations-card">
-              <div className="ott-card-header">
-                <div>
-                  <h3 className="ott-section-title">More Like This</h3>
-                  <span className="reviews-sub">Trending on TMDb</span>
-                </div>
-              </div>
-
-              <div className="watch-recommendations-grid">
-                {recommendedMovies.map((item, idx) => (
-                  <div
-                    key={idx}
-                    className="watch-rec-card"
-                    onClick={() => onBack()}
-                    title={`Search ${item.title}`}
-                  >
-                    <div className="watch-rec-poster-box">
-                      <img src={item.poster} alt={item.title} className="watch-rec-poster" loading="lazy" />
-                    </div>
-                    <div className="watch-rec-meta">
-                      <span className="watch-rec-title">{item.title}</span>
-                      {(item.year || item.rating) && (
-                        <div className="watch-rec-sub">
-                          {item.year && <span className="watch-rec-year">{item.year}</span>}
-                          {item.year && item.rating && <span className="stat-dot">•</span>}
-                          {item.rating && <span className="watch-rec-rating">★ {item.rating}</span>}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* Right Column: Metadata Cards & Quality Switcher */}
-        <div className="details-right-pane">
-          {/* Release Year */}
-          {(tmdbData?.year || meta.year) && (
-            <div className="ott-info-card">
-              <div className="info-card-header">
-                <Calendar size={16} className="text-muted" />
-                <span>Released Year</span>
-              </div>
-              <h4 className="info-card-value">{tmdbData?.year || meta.year}</h4>
-            </div>
-          )}
-
-          {/* TMDb Rating Card (only shown when real rating exists) */}
-          {rating && (
-            <div className="ott-info-card">
-              <div className="info-card-header">
-                <Star size={16} className="text-muted" />
-                <span>TMDb Rating</span>
-              </div>
-              <div className="ratings-grid">
-                <div className="rating-box">
-                  <div className="rating-score">
-                    <Star size={14} fill="#FFD700" color="#FFD700" />
-                    <span>{rating}</span>
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* Genres */}
-          {genres.length > 0 && (
-            <div className="ott-info-card">
-              <div className="info-card-header">
-                <Tag size={16} className="text-muted" />
-                <span>Genres</span>
-              </div>
-              <div className="genres-pills">
-                {genres.map((g) => (
-                  <span key={g} className="badge badge-quality">
-                    {g}
-                  </span>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* Director */}
-          {directors && (
-            <div className="ott-info-card">
-              <div className="info-card-header">
-                <User size={16} className="text-muted" />
-                <span>Director</span>
-              </div>
-              <h4 className="info-card-value text-sm">{directors}</h4>
-            </div>
-          )}
-
-
-          {/* ON-THE-FLY RELEASES & QUALITY SWITCHER (Cineforge Power Feature) */}
-          {versions.length > 1 && (
-            <div className="ott-info-card versions-switcher-card">
-              <div className="info-card-header">
-                <Layers size={16} className="text-red" />
-                <span>Available Releases ({versions.length})</span>
-              </div>
-              <p className="switcher-hint">
-                Switch quality or audio tracks directly:
-              </p>
-
-              <div className="releases-list">
-                {versions.map((ver, idx) => {
-                  const verMeta = parseMovieMetadata(ver.title, ver.display_text || ver.size || '')
-                  const currentId = candidate?.candidate_id || delivery?.candidate_id
-                  const currentText = (candidate?.display_text || candidate?.file_name || delivery?.file_name || delivery?.candidate_title || '').trim().toLowerCase()
-                  const verText = (ver.display_text || ver.file_name || ver.details || '').trim().toLowerCase()
-
-                  const isCurrent = Boolean(
-                    (currentId && ver.candidate_id && currentId === ver.candidate_id) ||
-                    (currentText && verText && currentText === verText) ||
-                    (candidate?.start_payload && ver.start_payload && candidate.start_payload === ver.start_payload)
-                  )
-
-                  return (
-                    <div
-                      key={ver.candidate_id || idx}
-                      className={`release-item ${isCurrent ? 'active' : ''}`}
-                      onClick={() => !isCurrent && onSwitchVersion(ver)}
-                    >
-                      <div className="release-left">
-                        <div className="release-badges">
-                          <span className="badge badge-quality">{ver.quality || verMeta.resolution}</span>
-                          {(ver.size || verMeta.fileSize) && (
-                            <span className="badge badge-sm">{ver.size || verMeta.fileSize}</span>
-                          )}
-                          {isCurrent && <span className="badge badge-red badge-sm">PLAYING</span>}
-                        </div>
-                        <span className="release-name" title={ver.display_text || ver.title}>
-                          {ver.display_text || ver.title}
-                        </span>
-                      </div>
-                      {!isCurrent && (
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm btn-switch"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            onSwitchVersion(ver)
-                          }}
-                        >
-                          <Play size={10} fill="#FFFFFF" /> Switch
-                        </button>
-                      )}
-                    </div>
-                  )
-                })}
-              </div>
-            </div>
-          )}
-        </div>
       </div>
     </div>
   )

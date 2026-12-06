@@ -1,0 +1,181 @@
+/* Copyright (C) 2017-2024 Smart code 203358507
+ * Adapted from Stremio Web src/routes/Search/styles.less & MetaRow/MetaItem for Cineforge.
+ */
+
+.search-container {
+  width: 100%;
+  min-height: 100vh;
+  background: var(--stremio-bg-primary);
+  padding: 5.5rem var(--page-gutter, 3rem) 4rem;
+  box-sizing: border-box;
+}
+
+.search-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 2rem;
+  flex-wrap: wrap;
+}
+
+.back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.55rem 1rem;
+  border-radius: 999px;
+  background: var(--stremio-surface-bg);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: var(--stremio-fg-primary);
+  font-size: 0.875rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.back-btn:hover {
+  background: var(--stremio-surface-hover);
+}
+
+.search-pill-trigger {
+  flex: 1;
+  max-width: 34rem;
+  height: 3rem;
+  border-radius: 3rem;
+  padding: 0 1.25rem;
+  background: var(--stremio-surface-bg);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: var(--stremio-fg-primary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  font-size: 0.95rem;
+  font-weight: 500;
+}
+
+.search-pill-trigger:hover {
+  background: var(--stremio-surface-hover);
+}
+
+.search-content {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 2.25rem;
+}
+
+.search-row {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.row-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.row-title {
+  font-size: 1.35rem;
+  font-weight: 700;
+  color: var(--stremio-fg-primary);
+  letter-spacing: -0.01em;
+}
+
+.meta-items-container {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(10.25rem, 1fr));
+  gap: 1.35rem 1rem;
+}
+
+.meta-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  background: transparent;
+  border: none;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+  color: var(--stremio-fg-primary);
+}
+
+.poster-container {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 2 / 3;
+  border-radius: 0.65rem;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.05);
+  border: 2px solid transparent;
+  transition: transform 0.18s var(--stremio-ease), border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.meta-item:hover .poster-container,
+.meta-item:focus-visible .poster-container {
+  transform: translateY(-3px);
+  border-color: var(--stremio-fg-primary);
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.65);
+}
+
+.poster-image {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.poster-placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--stremio-fg-tertiary);
+}
+
+.title-bar-container {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  padding: 0 0.15rem;
+}
+
+.title-label {
+  font-size: 0.9rem;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--stremio-fg-primary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.title-sub {
+  font-size: 0.78rem;
+  color: var(--stremio-fg-secondary);
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.message-container {
+  min-height: 18rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.85rem;
+  text-align: center;
+  color: var(--stremio-fg-secondary);
+}
+
+.message-label {
+  font-size: 1.25rem;
+  font-weight: 600;
+  color: var(--stremio-fg-primary);
+}

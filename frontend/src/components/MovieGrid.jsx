@@ -1,11 +1,12 @@
 import React, { useRef, useState, useEffect, useCallback } from 'react'
-import { Film, AlertCircle, ChevronLeft, ChevronRight, Loader2, Sparkles, TrendingUp, Star, Play, Flame, RefreshCw } from 'lucide-react'
+import { Film, AlertCircle, ArrowLeft, ChevronLeft, ChevronRight, Loader2, Sparkles, TrendingUp, Star, Play, Flame, RefreshCw } from 'lucide-react'
 import MovieCard from './MovieCard'
-import { getTrendingMovies, getPopularMovies, getTopRatedMovies, getRegionalMovies } from '../services/api'
-import { isOttReleased } from '../utils/helpers'
+import { getCatalog } from '../services/api'
+import { isCatalogItemValid } from '../utils/helpers'
+import { HOME_CATALOG_RAILS, createHomeDedupeTracker } from '../utils/catalogs'
 
 // Cineby Content Section Rail Component
-function HorizontalRail({ category, onSelectMovie, onQuickSearch }) {
+function HorizontalRail({ category, onSelectMovie, onQuickSearch, onSeeAll }) {
   const rowRef = useRef(null)
 
   const handleScroll = (direction) => {
@@ -23,7 +24,10 @@ function HorizontalRail({ category, onSelectMovie, onQuickSearch }) {
           {category.title}
         </h2>
         <div className="section-actions">
-          <button type="button" onClick={() => onQuickSearch(category.title)}>
+          <button
+            type="button"
+            onClick={() => (onSeeAll ? onSeeAll(category) : onQuickSearch?.(category.title))}
+          >
             See all
           </button>
         </div>
@@ -43,7 +47,7 @@ function HorizontalRail({ category, onSelectMovie, onQuickSearch }) {
         <div className="media-rail" ref={rowRef}>
           {category.movies.map((m, idx) => (
             <MovieCard
-              key={m.tmdb_id || `${m.title}-${idx}`}
+              key={m.imdb_id || m.tmdb_id || `${m.title}-${idx}`}
               group={{
                 title: m.title,
                 candidates: [
@@ -91,6 +95,85 @@ function HorizontalRail({ category, onSelectMovie, onQuickSearch }) {
   )
 }
 
+function RailSkeleton({ title }) {
+  return (
+    <section className="content-section" aria-label={title}>
+      <div className="section-heading">
+        <h2>
+          <span />
+          {title}
+        </h2>
+      </div>
+      <div className="rail-wrap">
+        <div className="media-rail">
+          {[1, 2, 3, 4, 5, 6, 7].map((i) => (
+            <div key={i} className="poster-card skeleton-card">
+              <div className="skeleton-details">
+                <div className="skeleton-line skeleton-title-line" />
+                <div className="skeleton-line skeleton-subtitle-line" />
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </section>
+  )
+}
+
+const TARGET_RAIL_CARDS = 18
+const MAX_PAGES_PER_RAIL = 5
+
+function LazyRailSlot({
+  railConfig,
+  railState,
+  index,
+  onNearViewport,
+  onSelectMovie,
+  onQuickSearch,
+  onSeeAll,
+}) {
+  const containerRef = useRef(null)
+
+  useEffect(() => {
+    if (index <= 1) return
+    const el = containerRef.current
+    if (!el) return
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          observer.disconnect()
+          onNearViewport(index)
+        }
+      },
+      { rootMargin: '320px 0px' }
+    )
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [index, onNearViewport])
+
+  if (railState?.status === 'empty') {
+    return null
+  }
+
+  if (railState?.status !== 'loaded') {
+    return (
+      <div ref={containerRef}>
+        <RailSkeleton title={railConfig.title} />
+      </div>
+    )
+  }
+
+  return (
+    <HorizontalRail
+      category={{ ...railConfig, isTop10: false, movies: railState.movies }}
+      onSelectMovie={onSelectMovie}
+      onQuickSearch={onQuickSearch}
+      onSeeAll={onSeeAll}
+    />
+  )
+}
+
 export default function MovieGrid({
   items,
   groupedItems,
@@ -105,130 +188,100 @@ export default function MovieGrid({
   onPageChange,
   onSelectMovie,
   onQuickSearch,
+  onSeeAll,
+  onBackHome,
   onChooseAnotherTitle,
+  priorityItems = [],
 }) {
-  const [rails, setRails] = useState([])
-  const [isLoadingRails, setIsLoadingRails] = useState(true)
-  const [railsError, setRailsError] = useState(false)
+  const [maxTriggeredIndex, setMaxTriggeredIndex] = useState(1)
+  const [railStates, setRailStates] = useState(() =>
+    HOME_CATALOG_RAILS.map((_, idx) => ({ status: idx <= 1 ? 'loading' : 'idle', movies: [] }))
+  )
+  const rawPagesCacheRef = useRef(new Map())
+  const coordinatorSeqRef = useRef(0)
 
-  const fetchAllRails = useCallback(async () => {
-    try {
-      setIsLoadingRails(true)
-      setRailsError(false)
-
-      // Request live data across distinct categories
-      const [trendingRes, trendingWeekRes, popularRes, topRatedRes, regionalRes] = await Promise.allSettled([
-        getTrendingMovies('day', 1),
-        getTrendingMovies('week', 1),
-        getPopularMovies(1),
-        getTopRatedMovies(1),
-        getRegionalMovies('ml', 1),
-      ])
-
-        const rawTrending =
-          trendingRes.status === 'fulfilled' && trendingRes.value?.results?.length
-            ? trendingRes.value.results.filter((m) => isOttReleased(m))
-            : []
-
-        const rawTrendingWeek =
-          trendingWeekRes.status === 'fulfilled' && trendingWeekRes.value?.results?.length
-            ? trendingWeekRes.value.results.filter((m) => isOttReleased(m))
-            : []
-
-        const rawPopular =
-          popularRes.status === 'fulfilled' && popularRes.value?.results?.length
-            ? popularRes.value.results.filter((m) => isOttReleased(m))
-            : []
-
-        const rawTopRated =
-          topRatedRes.status === 'fulfilled' && topRatedRes.value?.results?.length
-            ? topRatedRes.value.results.filter((m) => isOttReleased(m))
-            : []
-
-        const rawRegional =
-          regionalRes.status === 'fulfilled' && regionalRes.value?.results?.length
-            ? regionalRes.value.results.filter((m) => isOttReleased(m, { isRegional: true }))
-            : []
-
-        // STRICT DEDUPLICATION: Track seen movie titles across all rails so NO movie repeats
-        const seenTitles = new Set()
-
-        const dedupe = (list, count = 18) => {
-          const res = []
-          for (const m of list) {
-            const key = m.title.toLowerCase().trim()
-            if (seenTitles.has(key)) continue
-            seenTitles.add(key)
-            res.push(m)
-            if (res.length >= count) break
-          }
-          return res
-        }
-
-        // 1. Rail 1: TOP 10 Today (Top 10 daily trending)
-        const top10Movies = dedupe(rawTrending, 10)
-
-        // 2. Rail 2: Trending today (Deduplicated weekly trending hits)
-        const trendingMovies = dedupe(rawTrendingWeek, 18)
-
-        // 3. Rail 3: Popular Cinema (Deduplicated against trending)
-        const popularMovies = dedupe(rawPopular, 18)
-
-        // 4. Rail 4: Regional Spotlight
-        const regionalMovies = dedupe(rawRegional, 18)
-
-        // 5. Rail 5: Top Rated Masterpieces
-        const topRatedMovies = dedupe(rawTopRated, 18)
-
-        // Assemble Cineforge's live TMDb rails
-        const dynamicRails = [
-          {
-            id: 'top-10',
-            title: 'TOP 10 Today',
-            isTop10: true,
-            movies: top10Movies,
-          },
-          {
-            id: 'trending-today',
-            title: 'Trending today',
-            isTop10: false,
-            movies: trendingMovies,
-          },
-          {
-            id: 'popular-theatres',
-            title: 'Popular Cinema',
-            isTop10: false,
-            movies: popularMovies,
-          },
-          {
-            id: 'regional-spotlight',
-            title: 'Regional Spotlight',
-            isTop10: false,
-            movies: regionalMovies,
-          },
-          {
-            id: 'top-rated-masterpieces',
-            title: 'Top Rated Masterpieces',
-            isTop10: false,
-            movies: topRatedMovies,
-          },
-        ].filter((r) => r.movies && r.movies.length > 0)
-
-        setRails(dynamicRails)
-        if (dynamicRails.length === 0) {
-          setRailsError(true)
-        }
-      } catch (err) {
-        console.error('Failed to load discovery rails:', err)
-        setRailsError(true)
-      } finally {
-        setIsLoadingRails(false)
-      }
+  const handleNearViewport = useCallback((idx) => {
+    setMaxTriggeredIndex((prev) => (idx > prev ? idx : prev))
   }, [])
 
   useEffect(() => {
-    fetchAllRails()
-  }, [fetchAllRails])
+    if (searchQuery) return
+    const seq = ++coordinatorSeqRef.current
+
+    const runPriorityDedupe = async () => {
+      const tracker = createHomeDedupeTracker(priorityItems)
+      const nextStates = HOME_CATALOG_RAILS.map((_, idx) => ({
+        status: idx <= maxTriggeredIndex ? 'loading' : 'idle',
+        movies: [],
+      }))
+
+      for (let i = 0; i <= maxTriggeredIndex && i < HOME_CATALOG_RAILS.length; i++) {
+        if (coordinatorSeqRef.current !== seq) return
+        const rail = HOME_CATALOG_RAILS[i]
+        const selected = []
+        let currentPage = 1
+        let exhausted = false
+
+        while (selected.length < TARGET_RAIL_CARDS && currentPage <= MAX_PAGES_PER_RAIL && !exhausted) {
+          const cacheKey = `${rail.id}:p${currentPage}`
+          let res = rawPagesCacheRef.current.get(cacheKey)
+          if (!res) {
+            try {
+              res = await getCatalog(rail.mediaType, rail.catalog, currentPage, rail.genre || null)
+              if (coordinatorSeqRef.current !== seq) return
+              if (res && !res.failed) {
+                rawPagesCacheRef.current.set(cacheKey, res)
+              }
+            } catch {
+              res = { failed: true, results: [] }
+            }
+          }
+
+          if (!res || res.failed || !Array.isArray(res.results) || res.results.length === 0) {
+            exhausted = true
+            break
+          }
+
+          const validItems = res.results
+            .map((m) => ({ ...m, media_type: rail.mediaType }))
+            .filter((m) => isCatalogItemValid(m))
+
+          for (const item of validItems) {
+            if (tracker.isDuplicate(item)) continue
+            tracker.claim(item)
+            selected.push(item)
+            if (selected.length >= TARGET_RAIL_CARDS) break
+          }
+
+          const hasNext =
+            typeof res.has_more === 'boolean'
+              ? res.has_more
+              : res.next_page != null
+                ? Boolean(res.next_page)
+                : Number(res.page || currentPage) < Number(res.total_pages || currentPage)
+
+          if (!hasNext) {
+            exhausted = true
+          } else {
+            currentPage = typeof res.next_page === 'number' && res.next_page > currentPage
+              ? res.next_page
+              : currentPage + 1
+          }
+        }
+
+        nextStates[i] = {
+          status: selected.length > 0 ? 'loaded' : 'empty',
+          movies: selected,
+        }
+
+        if (coordinatorSeqRef.current === seq) {
+          setRailStates([...nextStates])
+        }
+      }
+    }
+
+    runPriorityDedupe()
+  }, [maxTriggeredIndex, priorityItems, searchQuery])
 
   // Loading State during search
   if (isLoading) {
@@ -257,18 +310,42 @@ export default function MovieGrid({
     )
   }
 
-  // Active search with results
-  if (searchQuery && items && items.length > 0) {
+  // Active search or category catalog results
+  if (searchQuery && ((items && items.length > 0) || (groupedItems && groupedItems.length > 0))) {
+    const isCatalogList = !(items && items.length > 0)
     return (
       <>
         <div className="search-results-container">
-          {/* Search stream count & pagination */}
+          {/* Search stream count / catalog header & pagination */}
           <div className="section-header" style={{ marginBottom: '16px' }}>
-            <div>
-              <p className="section-subtitle" style={{ margin: 0 }}>
-                Found {items.length} verified streams across {groupedItems.length} title releases
-              </p>
-            </div>
+            {isCatalogList ? (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' }}>
+                {onBackHome && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-back-ott"
+                    onClick={onBackHome}
+                  >
+                    <ArrowLeft size={16} />
+                    <span>Back</span>
+                  </button>
+                )}
+                <div>
+                  <h2 className="section-title" style={{ margin: 0 }}>
+                    {searchQuery}
+                  </h2>
+                  <p className="section-subtitle" style={{ margin: '4px 0 0' }}>
+                    {groupedItems.length} titles
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <div>
+                <p className="section-subtitle" style={{ margin: 0 }}>
+                  Found {items.length} verified streams across {groupedItems.length} title releases
+                </p>
+              </div>
+            )}
 
             {/* Pagination controls if multiple pages */}
             {totalPages > 1 && (
@@ -307,16 +384,7 @@ export default function MovieGrid({
           </div>
         </div>
 
-        {/* Dynamic Recommended Rails when few matches */}
-        {groupedItems.length <= 3 && rails.length > 0 && (
-          <div className="related-discovery-section">
-            <HorizontalRail
-              category={rails[0]}
-              onSelectMovie={onSelectMovie}
-              onQuickSearch={onQuickSearch}
-            />
-          </div>
-        )}
+        {/* Related discovery rail removed when few matches */}
       </>
     )
   }
@@ -363,72 +431,19 @@ export default function MovieGrid({
     )
   }
 
-  // Loading state for rails on initial load
-  if (isLoadingRails && rails.length === 0) {
-    return (
-      <div className="curated-discovery-rails">
-        {[1, 2].map((railIdx) => (
-          <div key={railIdx} className="content-rail-section">
-            <div className="rail-header">
-              <div
-                style={{
-                  width: '240px',
-                  height: '28px',
-                  background: 'rgba(255,255,255,0.08)',
-                  borderRadius: '6px',
-                }}
-                className="skeleton"
-              />
-            </div>
-            <div className="rail-scroll-track" style={{ overflow: 'hidden' }}>
-              {[1, 2, 3, 4, 5, 6].map((i) => (
-                <div key={i} className="rail-movie-item">
-                  <div className="poster-card skeleton-card">
-                    <div className="skeleton-details">
-                      <div className="skeleton-line skeleton-title-line" />
-                      <div className="skeleton-line skeleton-subtitle-line" />
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        ))}
-      </div>
-    )
-  }
-
-  // Plain-language error state with Retry if discovery rails failed to load
-  if (railsError && rails.length === 0) {
-    return (
-      <div className="home-hero-fallback" style={{ margin: '24px 0' }}>
-        <div className="hero-fallback-content">
-          <h2>Movies couldn&apos;t be loaded</h2>
-          <p>Check your internet connection and try again.</p>
-        </div>
-        <div className="hero-fallback-actions">
-          <button
-            type="button"
-            className="button button-primary"
-            onClick={fetchAllRails}
-            style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}
-          >
-            <RefreshCw size={15} /> Retry
-          </button>
-        </div>
-      </div>
-    )
-  }
-
-  // Default Home State: Fully Dynamic, Non-repeating, Released TMDb Discovery Rails
+  // Default Home State: Priority-deduplicated, lazy-loaded Cinemeta discovery rails
   return (
     <div className="curated-discovery-rails">
-      {rails.map((cat) => (
-        <HorizontalRail
-          key={cat.id}
-          category={cat}
+      {HOME_CATALOG_RAILS.map((railConfig, idx) => (
+        <LazyRailSlot
+          key={railConfig.id}
+          railConfig={railConfig}
+          railState={railStates[idx]}
+          index={idx}
+          onNearViewport={handleNearViewport}
           onSelectMovie={onSelectMovie}
           onQuickSearch={onQuickSearch}
+          onSeeAll={onSeeAll}
         />
       ))}
     </div>

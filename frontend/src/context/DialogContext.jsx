@@ -55,15 +55,37 @@ export function DialogProvider({ children }) {
 
   /**
    * Triggers a Cineforge toast notification.
+   * Accepts either `{ type, title, message, duration }` or `(message, isErrorOrType)`.
    */
-  const showToast = useCallback((toast) => {
+  const showToast = useCallback((toastOrMessage, isErrorOrType = false) => {
+    const normalized =
+      typeof toastOrMessage === 'string'
+        ? {
+            type:
+              typeof isErrorOrType === 'string'
+                ? isErrorOrType
+                : isErrorOrType
+                ? 'error'
+                : 'info',
+            message: toastOrMessage,
+          }
+        : toastOrMessage && typeof toastOrMessage === 'object'
+        ? toastOrMessage
+        : null
+
+    if (!normalized) return null
+
+    const title = typeof normalized.title === 'string' ? normalized.title.trim() : ''
+    const message = typeof normalized.message === 'string' ? normalized.message.trim() : ''
+    if (!title && !message) return null
+
     const id = Date.now() + Math.random().toString(36).substring(2, 6)
     const newToast = {
       id,
-      type: toast.type || 'info', // 'success' | 'error' | 'info'
-      title: toast.title,
-      message: toast.message || '',
-      duration: toast.duration ?? 4500,
+      type: normalized.type || 'info', // 'success' | 'error' | 'info'
+      title: title || undefined,
+      message,
+      duration: normalized.duration ?? 4500,
     }
     setToasts((prev) => [...prev, newToast])
     return id

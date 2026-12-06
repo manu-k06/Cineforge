@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react'
+import React, { useState, useEffect, useRef, useCallback } from 'react'
 import {
   X,
   QrCode,
@@ -44,52 +44,13 @@ export default function TelegramConnectModal({ isOpen, onClose, onStatusChange }
   const [phoneError, setPhoneError] = useState(null)
 
   const pollIntervalRef = useRef(null)
-
-  // Load initial status whenever modal opens
-  useEffect(() => {
-    if (!isOpen) {
-      if (pollIntervalRef.current) clearInterval(pollIntervalRef.current)
-      return
-    }
-
-    const fetchStatus = async () => {
-      setIsLoadingStatus(true)
-      try {
-        const res = await getTelegramAuthStatus()
-        setAuthStatus(res)
-        if (onStatusChange) onStatusChange(res)
-
-        // If disconnected and on QR tab, trigger QR code start
-        if (!res.connected && activeTab === 'qr') {
-          loadQr()
-        }
-      } catch (err) {
-        console.warn('Failed to load status:', err)
-      } finally {
-        setIsLoadingStatus(false)
-      }
-    }
-
-    fetchStatus()
-
-    return () => {
-      if (pollIntervalRef.current) clearInterval(pollIntervalRef.current)
-    }
-  }, [isOpen])
-
-  // ESC key to close
-  useEffect(() => {
-    const handleKeyDown = (e) => {
-      if (e.key === 'Escape' && isOpen) {
-        onClose()
-      }
-    }
-    window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [isOpen, onClose])
+  const activeTabRef = useRef(activeTab)
+  activeTabRef.current = activeTab
+  const onStatusChangeRef = useRef(onStatusChange)
+  onStatusChangeRef.current = onStatusChange
 
   // Start QR login
-  const loadQr = async () => {
+  const loadQr = useCallback(async () => {
     setIsQrLoading(true)
     setQrError(null)
     if (pollIntervalRef.current) clearInterval(pollIntervalRef.current)
@@ -106,7 +67,7 @@ export default function TelegramConnectModal({ isOpen, onClose, onStatusChange }
             clearInterval(pollIntervalRef.current)
             const updated = await getTelegramAuthStatus()
             setAuthStatus(updated)
-            if (onStatusChange) onStatusChange(updated)
+            if (onStatusChangeRef.current) onStatusChangeRef.current(updated)
           } else if (checkRes.status === 'expired') {
             clearInterval(pollIntervalRef.current)
             setQrError('QR code has expired. Please refresh.')
@@ -120,7 +81,50 @@ export default function TelegramConnectModal({ isOpen, onClose, onStatusChange }
     } finally {
       setIsQrLoading(false)
     }
-  }
+  }, [])
+
+  // Load initial status whenever modal opens
+  useEffect(() => {
+    if (!isOpen) {
+      if (pollIntervalRef.current) clearInterval(pollIntervalRef.current)
+      return
+    }
+
+    const fetchStatus = async () => {
+      setIsLoadingStatus(true)
+      try {
+        const res = await getTelegramAuthStatus()
+        setAuthStatus(res)
+        if (onStatusChangeRef.current) onStatusChangeRef.current(res)
+
+        // If disconnected and on QR tab, trigger QR code start
+        if (!res.connected && activeTabRef.current === 'qr') {
+          loadQr()
+        }
+      } catch (err) {
+        console.warn('Failed to load status:', err)
+      } finally {
+        setIsLoadingStatus(false)
+      }
+    }
+
+    fetchStatus()
+
+    return () => {
+      if (pollIntervalRef.current) clearInterval(pollIntervalRef.current)
+    }
+  }, [isOpen, loadQr])
+
+  // ESC key to close
+  useEffect(() => {
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape' && isOpen) {
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [isOpen, onClose])
 
   // Switch tabs
   const handleTabChange = (tab) => {

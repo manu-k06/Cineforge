@@ -1,14 +1,23 @@
 import React, { useState, useRef, useEffect } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom'
-import { Bookmark, LogOut, User, ChevronDown, UserPlus } from 'lucide-react'
+import { Bookmark, LogOut, User, ChevronDown, MessageSquare, ShieldCheck } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
 import { useWatchHistory } from '../context/WatchHistoryContext'
 import { getAvatarSrc, getAvatarInfo } from '../utils/avatars'
 import AvatarPickerModal from './AvatarPickerModal'
-import TelegramConnectModal from './TelegramConnectModal'
+import AccountCenterModal from './AccountCenterModal'
+import CloudFeedbackModal from './CloudFeedbackModal'
+import NotificationsMenu from './NotificationsMenu'
+import WindowControls from './WindowControls'
 import { isDesktopApp, getTelegramAuthStatus } from '../services/api'
 
-export default function Navbar({ onSearchClick, isBackendOnline, activeTab, setActiveTab }) {
+export default function Navbar({
+  onSearchClick,
+  isBackendOnline,
+  activeTab,
+  setActiveTab,
+  announcements = [],
+}) {
   const navigate = useNavigate()
   const location = useLocation()
   const { user, profile, openAuthModal, signOut, updateProfile } = useAuth()
@@ -17,7 +26,8 @@ export default function Navbar({ onSearchClick, isBackendOnline, activeTab, setA
   const [isBrowseOpen, setIsBrowseOpen] = useState(false)
   const [isScrolled, setIsScrolled] = useState(false)
   const [isAvatarPickerOpen, setIsAvatarPickerOpen] = useState(false)
-  const [isTelegramModalOpen, setIsTelegramModalOpen] = useState(() => {
+  const [isFeedbackModalOpen, setIsFeedbackModalOpen] = useState(false)
+  const [isAccountCenterOpen, setIsAccountCenterOpen] = useState(() => {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search)
       return params.get('open_telegram') === '1' || params.get('open_qr') === '1'
@@ -38,14 +48,19 @@ export default function Navbar({ onSearchClick, isBackendOnline, activeTab, setA
     return null
   })
 
-  // Fetch desktop Telegram auth status if running in desktop environment
+  // Fetch desktop Telegram auth status on mount and whenever Cineforge user owner syncs
   useEffect(() => {
-    if (isDesktopApp()) {
-      getTelegramAuthStatus()
-        .then((status) => setTelegramStatus(status))
-        .catch(() => {})
+    const refreshTg = () => {
+      if (isDesktopApp()) {
+        getTelegramAuthStatus()
+          .then((status) => setTelegramStatus(status))
+          .catch(() => {})
+      }
     }
-  }, [])
+    refreshTg()
+    window.addEventListener('cineforge-telegram-owner-synced', refreshTg)
+    return () => window.removeEventListener('cineforge-telegram-owner-synced', refreshTg)
+  }, [user?.id])
 
   const dropdownRef = useRef(null)
   const browseRef = useRef(null)
@@ -86,12 +101,15 @@ export default function Navbar({ onSearchClick, isBackendOnline, activeTab, setA
   }
 
   return (
-    <header className={`site-header ${isScrolled ? 'is-scrolled' : ''}`}>
+    <header
+      className={`site-header ${isScrolled ? 'is-scrolled' : ''}`}
+      data-tauri-drag-region
+    >
       {/* Brand: Aperture Mark + Cineforge */}
       <div className="brand" onClick={() => handleNav('/', 'home')} title="Cineforge Home">
         <img
           className="brand-image"
-          src="/assets/images/aperture-mark.png"
+          src="/assets/images/cineforge-icon.png"
           alt="Cineforge"
           onError={(e) => {
             e.target.style.display = 'none'
@@ -109,7 +127,7 @@ export default function Navbar({ onSearchClick, isBackendOnline, activeTab, setA
           Home
         </button>
 
-        {/* Browse Popover Dropdown */}
+        {/* Explore Dropdown */}
         <div className="nav-menu nav-browse-menu" ref={browseRef}>
           <button
             className={`nav-menu-trigger ${['movies', 'shows', 'history', 'watchlist'].includes(activeTab) ? 'is-active' : ''} ${isBrowseOpen ? 'is-open' : ''}`}
@@ -117,71 +135,65 @@ export default function Navbar({ onSearchClick, isBackendOnline, activeTab, setA
             onClick={() => setIsBrowseOpen((prev) => !prev)}
             aria-expanded={isBrowseOpen}
           >
-            Browse <span className="nav-chevron" aria-hidden="true">⏷</span>
+            Explore <span className="nav-chevron" aria-hidden="true">⏷</span>
           </button>
 
           {isBrowseOpen && (
-            <div className="nav-popover nav-browse-panel">
-              <div className="browse-panel-top">
-                <strong className="browse-panel-title">Browse</strong>
-                <span>Library & discovery</span>
-              </div>
-
-              <p className="menu-eyebrow">Discover</p>
-              <div className="menu-discovery-grid">
-                <button
-                  type="button"
-                  className="menu-discovery-card"
-                  onClick={() => {
-                    handleNav('/movies', 'movies')
-                    setIsBrowseOpen(false)
-                  }}
-                >
-                  <strong>Movies</strong>
-                  <small>Explore the catalogue</small>
-                </button>
-                <button
-                  type="button"
-                  className="menu-discovery-card"
-                  onClick={() => {
-                    handleNav('/series', 'shows')
-                    setIsBrowseOpen(false)
-                  }}
-                >
-                  <strong>TV Shows</strong>
-                  <small>Series and episodes</small>
-                </button>
-              </div>
-
-              <p className="menu-eyebrow">Your library</p>
-              <div className="menu-personal-grid">
-                <button
-                  type="button"
-                  className="personal-menu-card"
-                  onClick={() => {
-                    handleNav('/history', 'history')
-                    setIsBrowseOpen(false)
-                  }}
-                >
-                  <strong>History</strong>
-                  <span>Pick up where you left off</span>
-                </button>
-                <button
-                  type="button"
-                  className="personal-menu-card"
-                  onClick={() => {
-                    handleNav('/watchlist', 'watchlist')
-                    setIsBrowseOpen(false)
-                  }}
-                >
-                  <strong>Watchlist</strong>
-                  <span>Saved for later {watchlist.length > 0 && `(${watchlist.length})`}</span>
-                </button>
-              </div>
+            <div className="nav-popover nav-browse-panel" role="menu">
+              <button
+                type="button"
+                role="menuitem"
+                className={`explore-menu-item ${activeTab === 'movies' ? 'is-active' : ''}`}
+                onClick={() => {
+                  handleNav('/movies', 'movies')
+                  setIsBrowseOpen(false)
+                }}
+              >
+                Movies
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className={`explore-menu-item ${activeTab === 'shows' ? 'is-active' : ''}`}
+                onClick={() => {
+                  handleNav('/series', 'shows')
+                  setIsBrowseOpen(false)
+                }}
+              >
+                TV Shows
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className={`explore-menu-item ${activeTab === 'watchlist' ? 'is-active' : ''}`}
+                onClick={() => {
+                  handleNav('/watchlist', 'watchlist')
+                  setIsBrowseOpen(false)
+                }}
+              >
+                <span>Watchlist</span>
+                {watchlist.length > 0 && (
+                  <span className="explore-menu-count">{watchlist.length}</span>
+                )}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className={`explore-menu-item ${activeTab === 'history' ? 'is-active' : ''}`}
+                onClick={() => {
+                  handleNav('/history', 'history')
+                  setIsBrowseOpen(false)
+                }}
+              >
+                History
+              </button>
             </div>
           )}
         </div>
       </nav>
+
+      {/* Draggable empty header space */}
+      <div className="header-drag-spacer" data-tauri-drag-region />
 
       {/* Header Actions: Search & User Profile / Auth */}
       <div className="header-actions">
@@ -195,58 +207,22 @@ export default function Navbar({ onSearchClick, isBackendOnline, activeTab, setA
           ⌕
         </button>
 
-        {/* Telegram Connect Pill (Desktop App or preview mode) */}
-        {(isDesktopApp() || Boolean(typeof window !== 'undefined' && (new URLSearchParams(window.location.search).get('telegram') || new URLSearchParams(window.location.search).get('open_telegram') || new URLSearchParams(window.location.search).get('open_qr')))) && (
-          <button
-            type="button"
-            data-testid="telegram-connect-btn"
-            onClick={() => setIsTelegramModalOpen(true)}
-            title={
-              telegramStatus?.connected
-                ? `Telegram Connected: ${telegramStatus?.user?.first_name || 'Account'} (${telegramStatus?.user?.username ? '@' + telegramStatus.user.username : 'Active'})`
-                : 'Connect your personal Telegram account'
-            }
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '7px',
-              padding: '6px 14px',
-              borderRadius: '20px',
-              border: `1px solid ${telegramStatus?.connected ? 'rgba(34, 197, 94, 0.3)' : 'rgba(0, 136, 204, 0.3)'}`,
-              backgroundColor: telegramStatus?.connected ? 'rgba(34, 197, 94, 0.12)' : 'rgba(0, 136, 204, 0.12)',
-              color: telegramStatus?.connected ? '#4ade80' : '#38bdf8',
-              fontSize: '0.82rem',
-              fontWeight: 500,
-              cursor: 'pointer',
-              transition: 'all 0.2s ease',
-            }}
-          >
-            <span
-              style={{
-                width: '7px',
-                height: '7px',
-                borderRadius: '50%',
-                backgroundColor: telegramStatus?.connected ? '#22c55e' : '#0284c7',
-                boxShadow: telegramStatus?.connected ? '0 0 6px #22c55e' : 'none',
-                display: 'inline-block',
-              }}
-            />
-            <span>
-              {telegramStatus?.connected
-                ? (telegramStatus?.user?.first_name || 'Telegram')
-                : 'Connect Telegram'}
-            </span>
-          </button>
-        )}
+        <NotificationsMenu announcements={announcements} user={user} />
 
+        {/* Unified Account Center Trigger */}
         {user ? (
           <button
             className="nav-profile-pill"
             type="button"
+            data-testid="account-center-btn"
             onClick={() => setIsDropdownOpen((prev) => !prev)}
             aria-expanded={isDropdownOpen}
-            aria-label="User account menu"
-            title={`${displayName} (${user.email})`}
+            aria-label="Account Center menu"
+            title={`${displayName} (${user.email})${
+              telegramStatus?.connected
+                ? ` · Telegram: ${telegramStatus?.user?.first_name || 'Connected'}`
+                : ' · Telegram disconnected'
+            }`}
           >
             <div className="nav-profile-avatar-wrap">
               <img
@@ -256,26 +232,44 @@ export default function Navbar({ onSearchClick, isBackendOnline, activeTab, setA
               />
             </div>
             <span className="nav-profile-name">{firstName}</span>
+            {isDesktopApp() && (
+              <span
+                aria-hidden="true"
+                style={{
+                  width: '7px',
+                  height: '7px',
+                  borderRadius: '50%',
+                  backgroundColor: telegramStatus?.connected ? '#22c55e' : '#64748b',
+                  flexShrink: 0,
+                }}
+              />
+            )}
             <ChevronDown size={13} className={`nav-profile-chevron ${isDropdownOpen ? 'is-rotated' : ''}`} />
           </button>
         ) : (
           <button
             className="nav-guest-pill"
             type="button"
-            onClick={() => {
-              const currentPath = location.pathname + location.search
-              const redirectParam = !currentPath.startsWith('/login') && !currentPath.startsWith('/signup')
-                ? `?redirect=${encodeURIComponent(currentPath)}`
-                : ''
-              navigate(`/login${redirectParam}`)
-            }}
-            title="Sign in to sync your library across devices"
+            data-testid="account-center-btn"
+            onClick={() => setIsAccountCenterOpen(true)}
+            title="My Account"
           >
             <div className="nav-guest-icon-badge">
               <User size={14} />
             </div>
-            <span className="nav-guest-text">Sign In</span>
-            <span className="nav-guest-tag">Sync</span>
+            <span className="nav-guest-text">Account</span>
+            {isDesktopApp() && (
+              <span
+                aria-hidden="true"
+                style={{
+                  width: '7px',
+                  height: '7px',
+                  borderRadius: '50%',
+                  backgroundColor: telegramStatus?.connected ? '#22c55e' : '#64748b',
+                  flexShrink: 0,
+                }}
+              />
+            )}
           </button>
         )}
 
@@ -324,23 +318,32 @@ export default function Navbar({ onSearchClick, isBackendOnline, activeTab, setA
               </button>
             </div>
 
-            {/* Account Actions: Add Another Account & Sign Out */}
+            {/* Account Actions: Suggestions & Donations, Add Another Account & Sign Out */}
             <div className="user-profile-footer">
               <button
                 type="button"
                 className="user-action-button"
-                onClick={async () => {
+                onClick={() => {
                   setIsDropdownOpen(false)
-                  await signOut()
-                  const currentPath = location.pathname + location.search
-                  const redirectParam = !currentPath.startsWith('/login') && !currentPath.startsWith('/signup')
-                    ? `?redirect=${encodeURIComponent(currentPath)}`
-                    : ''
-                  navigate(`/login${redirectParam}`)
+                  setIsFeedbackModalOpen(true)
                 }}
               >
-                <UserPlus size={14} />
-                <span>Add another account</span>
+                <MessageSquare size={14} />
+                <span>Suggestions &amp; Donations</span>
+              </button>
+
+              <button
+                type="button"
+                className="user-action-button"
+                onClick={() => {
+                  setIsDropdownOpen(false)
+                  setIsAccountCenterOpen(true)
+                }}
+              >
+                <ShieldCheck size={14} color={telegramStatus?.connected ? '#4ade80' : '#38bdf8'} />
+                <span>
+                  My Account ({telegramStatus?.connected ? telegramStatus?.user?.first_name || 'Connected' : 'Telegram'})
+                </span>
               </button>
 
               <button
@@ -352,12 +355,15 @@ export default function Navbar({ onSearchClick, isBackendOnline, activeTab, setA
                 }}
               >
                 <LogOut size={14} />
-                <span>Sign Out</span>
+                <span>Sign out</span>
               </button>
             </div>
           </div>
         )}
       </div>
+
+      {/* Desktop Window Controls (Minimize / Maximize / Close) */}
+      <WindowControls />
 
       {/* Superhero Avatar Picker Modal */}
       <AvatarPickerModal
@@ -369,11 +375,22 @@ export default function Navbar({ onSearchClick, isBackendOnline, activeTab, setA
         }}
       />
 
-      {/* Telegram Connect Modal (Desktop App) */}
-      <TelegramConnectModal
-        isOpen={isTelegramModalOpen}
-        onClose={() => setIsTelegramModalOpen(false)}
+      {/* Unified Account Center Modal */}
+      <AccountCenterModal
+        isOpen={isAccountCenterOpen}
+        onClose={() => setIsAccountCenterOpen(false)}
         onStatusChange={(status) => setTelegramStatus(status)}
+        onOpenAvatarPicker={() => setIsAvatarPickerOpen(true)}
+        onOpenFeedback={() => {
+          setIsAccountCenterOpen(false)
+          setIsFeedbackModalOpen(true)
+        }}
+      />
+
+      {/* Cloud Suggestions & Donations Modal */}
+      <CloudFeedbackModal
+        isOpen={isFeedbackModalOpen}
+        onClose={() => setIsFeedbackModalOpen(false)}
       />
     </header>
   )

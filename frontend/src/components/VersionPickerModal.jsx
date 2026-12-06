@@ -61,8 +61,7 @@ export default function VersionPickerModal({ group, onClose, onSelectCandidate }
   const [showAllFiles, setShowAllFiles] = useState(false)
   const [selectedLang, setSelectedLang] = useState('all')
 
-  const allCandidates = group?.candidates || []
-  if (allCandidates.length === 0) return null
+  const allCandidates = useMemo(() => group?.candidates || [], [group?.candidates])
 
   // 1. Compute available languages and counts
   const { availableLangs, langCounts } = useMemo(() => {
@@ -82,6 +81,8 @@ export default function VersionPickerModal({ group, onClose, onSelectCandidate }
     if (selectedLang === 'all') return allCandidates
     return allCandidates.filter((c) => categorizeLanguage(c) === selectedLang)
   }, [allCandidates, selectedLang])
+
+  if (allCandidates.length === 0) return null
 
   // 3. Categorize active candidates into 3 consumer-friendly tiers
   const uhdCandidates = filteredCandidates.filter((c) =>

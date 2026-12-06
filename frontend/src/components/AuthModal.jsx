@@ -1,10 +1,11 @@
 import React, { useState, useEffect } from 'react'
 import { useNavigate, useSearchParams, useLocation } from 'react-router-dom'
 import { X, Mail, Lock, User, AlertCircle, CheckCircle2, Loader2, ExternalLink, KeyRound, ArrowLeft } from 'lucide-react'
-import { useAuth } from '../context/AuthContext'
+import { formatSupabaseAuthError, getEmailRedirectUrl, useAuth } from '../context/AuthContext'
 import { supabase } from '../services/supabase'
+import './AuthModal.css'
 
-export default function AuthModal({ isOpen, onClose }) {
+export default function AuthModal({ isOpen, onClose, required = false }) {
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
   const location = useLocation()
@@ -34,6 +35,9 @@ export default function AuthModal({ isOpen, onClose }) {
   const [resetEmailSentTo, setResetEmailSentTo] = useState(null)
   const [resendLoading, setResendLoading] = useState(false)
   const [resendSent, setResendSent] = useState(false)
+  const [resendError, setResendError] = useState('')
+  const [confirmLogoError, setConfirmLogoError] = useState(false)
+  const [confirmWordmarkError, setConfirmWordmarkError] = useState(false)
 
   const handleModalClose = () => {
     if (onClose) onClose()
@@ -75,6 +79,7 @@ export default function AuthModal({ isOpen, onClose }) {
       setUnconfirmedEmail(null)
       setResetEmailSentTo(null)
       setResendSent(false)
+      setResendError('')
     }
   }, [isOpen, authModalTab])
 
@@ -107,15 +112,27 @@ export default function AuthModal({ isOpen, onClose }) {
   const handleResendSignupEmail = async () => {
     if (!unconfirmedEmail || !supabase) return
     setResendLoading(true)
+    setResendError('')
     try {
-      await supabase.auth.resend({
+      const { error: resendErr } = await supabase.auth.resend({
         type: 'signup',
         email: unconfirmedEmail,
+        options: {
+          emailRedirectTo: getEmailRedirectUrl(),
+        },
       })
+      if (resendErr) {
+        setResendError(
+          formatSupabaseAuthError(resendErr) ||
+            'Could not resend the confirmation email. Please try again.'
+        )
+        return
+      }
       setResendSent(true)
       setTimeout(() => setResendSent(false), 6000)
     } catch (err) {
       console.warn('[Cineforge Auth] Resend email error:', err)
+      setResendError('Could not resend the confirmation email. Please try again.')
     } finally {
       setResendLoading(false)
     }
@@ -153,7 +170,7 @@ export default function AuthModal({ isOpen, onClose }) {
           }, 1200)
         }
       } catch (err) {
-        setError(err.message || 'Failed to create account. Please try again.')
+        setError(formatSupabaseAuthError(err, 'Failed to create account. Please try again.'))
       } finally {
         setLoading(false)
       }
@@ -168,7 +185,7 @@ export default function AuthModal({ isOpen, onClose }) {
           handleSuccessRedirect()
         }, 800)
       } catch (err) {
-        setError(err.message || 'Invalid email or password.')
+        setError(formatSupabaseAuthError(err, 'Invalid email or password.'))
       } finally {
         setLoading(false)
       }
@@ -185,7 +202,7 @@ export default function AuthModal({ isOpen, onClose }) {
         await resetPasswordForEmail(email.trim())
         setResetEmailSentTo(email.trim())
       } catch (err) {
-        setError(err.message || 'Failed to send reset link. Please check your email address.')
+        setError(formatSupabaseAuthError(err, 'Failed to send reset link. Please check your email address.'))
       } finally {
         setLoading(false)
       }
@@ -216,7 +233,7 @@ export default function AuthModal({ isOpen, onClose }) {
           setSuccessMsg('You can now sign in with your new password.')
         }, 1500)
       } catch (err) {
-        setError(err.message || 'Failed to update password. Link may have expired.')
+        setError(formatSupabaseAuthError(err, 'Failed to update password. Link may have expired.'))
       } finally {
         setLoading(false)
       }
@@ -232,303 +249,207 @@ export default function AuthModal({ isOpen, onClose }) {
       case 'update_password':
         return 'Choose a new password for your account'
       default:
-        return 'Sign in to access your watch history'
+        return ''
     }
   }
 
+  const headerSubtitle = unconfirmedEmail
+    ? 'Confirm your email to activate your account'
+    : resetEmailSentTo
+    ? 'Check your email to finish resetting your password'
+    : getSubtitle()
+
   return (
     <div
-      style={{
-        position: 'fixed',
-        inset: 0,
-        zIndex: 9999,
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        backgroundColor: 'rgba(5, 7, 12, 0.85)',
-        backdropFilter: 'blur(8px)',
-        padding: '16px',
-      }}
-      onClick={handleModalClose}
+      className="auth-modal-backdrop"
+      onClick={required ? undefined : handleModalClose}
     >
       <div
-        style={{
-          width: '100%',
-          maxWidth: '440px',
-          maxHeight: '92vh',
-          overflowY: 'auto',
-          backgroundColor: '#11131a',
-          border: '1px solid rgba(255, 255, 255, 0.12)',
-          borderRadius: '16px',
-          boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.75), 0 0 30px rgba(229, 0, 0, 0.15)',
-          animation: 'fadeIn 0.2s ease-out',
-        }}
+        className="auth-modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Cineforge account"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Header with Title and Close Button */}
+        <div className="auth-modal-accent-line" aria-hidden="true" />
+
+        {/* Header with Consistent Brand Logo and Close Button */}
         <div
-          style={{
-            padding: '24px 28px 16px',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            borderBottom: '1px solid rgba(255, 255, 255, 0.08)',
-          }}
+          className={`auth-modal-header ${headerSubtitle ? '' : 'auth-modal-header--compact'}`}
         >
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <span
-                style={{
-                  fontSize: '18px',
-                  fontWeight: '800',
-                  letterSpacing: '1px',
-                  color: '#ffffff',
-                }}
-              >
-                CINE<span style={{ color: '#E50000' }}>FORGE</span>
-              </span>
+          <div className="auth-modal-brand-block">
+            <div className="auth-modal-brand">
+              {!confirmWordmarkError ? (
+                <img
+                  className="auth-modal-brand-wordmark"
+                  src="/assets/images/cineforge-wordmark.png"
+                  alt="Cineforge"
+                  onError={() => setConfirmWordmarkError(true)}
+                />
+              ) : (
+                <>
+                  {!confirmLogoError && (
+                    <img
+                      className="auth-modal-brand-icon"
+                      src="/assets/images/cineforge-icon.png"
+                      alt="Cineforge"
+                      onError={() => setConfirmLogoError(true)}
+                    />
+                  )}
+                  <span className="auth-modal-brand-text">Cineforge</span>
+                </>
+              )}
             </div>
-            <p style={{ margin: '4px 0 0', fontSize: '13px', color: '#8e95a5' }}>
-              {getSubtitle()}
-            </p>
+            {headerSubtitle && (
+              <p className="auth-modal-subtitle">{headerSubtitle}</p>
+            )}
           </div>
-          <button
-            onClick={handleModalClose}
-            style={{
-              background: 'transparent',
-              border: 'none',
-              color: '#8e95a5',
-              cursor: 'pointer',
-              padding: '6px',
-              borderRadius: '8px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              transition: 'color 0.2s',
-            }}
-            aria-label="Close"
-          >
-            <X size={20} />
-          </button>
+          {!required && (
+            <button
+              type="button"
+              className="auth-modal-close"
+              onClick={handleModalClose}
+              aria-label="Close"
+            >
+              <X size={18} aria-hidden="true" />
+            </button>
+          )}
         </div>
 
         {/* 1. Account Confirmation Inbox Screen */}
         {unconfirmedEmail ? (
-          <div style={{ padding: '36px 28px 32px', textAlign: 'center' }}>
-            <div
-              style={{
-                width: '64px',
-                height: '64px',
-                borderRadius: '50%',
-                backgroundColor: 'rgba(229, 0, 0, 0.15)',
-                border: '1px solid rgba(229, 0, 0, 0.35)',
-                boxShadow: '0 0 30px rgba(229, 0, 0, 0.25)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                margin: '0 auto 20px',
-                color: '#ff4d4d',
-              }}
-            >
-              <Mail size={32} />
+          <div className="auth-confirm-view">
+            <div className="auth-confirm-envelope" aria-hidden="true">
+              <Mail size={26} />
             </div>
 
-            <h3 style={{ margin: '0 0 8px', fontSize: '20px', fontWeight: '800', color: '#ffffff', letterSpacing: '-0.3px' }}>
-              Check your inbox
-            </h3>
-            <p style={{ margin: '0 0 16px', fontSize: '13.5px', color: '#a7abb5', lineHeight: '1.5' }}>
-              We've sent an activation link to:
-            </p>
-            <div
-              style={{
-                display: 'inline-block',
-                backgroundColor: 'rgba(255, 255, 255, 0.06)',
-                border: '1px solid rgba(255, 255, 255, 0.14)',
-                borderRadius: '8px',
-                padding: '8px 16px',
-                fontSize: '14px',
-                fontWeight: '600',
-                color: '#f5f5f2',
-                marginBottom: '20px',
-                wordBreak: 'break-all',
-              }}
-            >
-              {unconfirmedEmail}
+            <div className="auth-confirm-copy">
+              <h3 className="auth-confirm-title">Check your email</h3>
+              <p className="auth-confirm-subtitle">We sent a confirmation link to</p>
             </div>
 
-            <p style={{ margin: '0 0 24px', fontSize: '12.5px', color: '#8e95a5', lineHeight: '1.5' }}>
-              Click the <strong>Activate Account</strong> button in the email from Cineforge to start streaming.
+            <div className="auth-confirm-email-pill">{unconfirmedEmail}</div>
+
+            <p className="auth-confirm-body">
+              Click the link in the email to activate your Cineforge account and start watching.
             </p>
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            <div className="auth-confirm-actions">
               <a
-                href={unconfirmedEmail.includes('@gmail.') ? 'https://mail.google.com' : `mailto:${unconfirmedEmail}`}
+                className="auth-confirm-primary"
+                href={
+                  /@(?:gmail|googlemail)\./i.test(unconfirmedEmail)
+                    ? 'https://mail.google.com'
+                    : `mailto:${unconfirmedEmail}`
+                }
                 target="_blank"
                 rel="noopener noreferrer"
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: '8px',
-                  width: '100%',
-                  padding: '12px',
-                  backgroundColor: '#E50000',
-                  color: '#ffffff',
-                  borderRadius: '8px',
-                  fontSize: '14px',
-                  fontWeight: '700',
-                  textDecoration: 'none',
-                  boxShadow: '0 4px 14px rgba(229, 0, 0, 0.4)',
-                  transition: 'all 0.2s ease',
-                  boxSizing: 'border-box',
-                }}
+                aria-label={
+                  /@(?:gmail|googlemail)\./i.test(unconfirmedEmail)
+                    ? 'Open Gmail'
+                    : 'Open Email App'
+                }
               >
-                <ExternalLink size={15} />
-                {unconfirmedEmail.includes('@gmail.') ? 'Open Gmail' : 'Open Email App'}
+                <ExternalLink size={16} aria-hidden="true" />
+                <span>
+                  {/@(?:gmail|googlemail)\./i.test(unconfirmedEmail)
+                    ? 'Open Gmail'
+                    : 'Open Email App'}
+                </span>
               </a>
 
               <button
                 type="button"
+                className="auth-confirm-secondary"
                 onClick={handleResendSignupEmail}
                 disabled={resendLoading || resendSent}
-                style={{
-                  background: 'transparent',
-                  border: 'none',
-                  color: resendSent ? '#34d399' : '#a7abb5',
-                  fontSize: '12.5px',
-                  cursor: resendSent ? 'default' : 'pointer',
-                  padding: '6px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: '6px',
-                }}
+                aria-label="Resend confirmation email"
               >
                 {resendLoading ? (
                   <>
-                    <Loader2 size={13} className="animate-spin" /> Resending...
-                  </>
-                ) : resendSent ? (
-                  <>
-                    <CheckCircle2 size={14} color="#34d399" /> Activation email resent!
+                    <Loader2 size={15} className="animate-spin" aria-hidden="true" />
+                    <span>Resending...</span>
                   </>
                 ) : (
-                  <>Didn't receive it? <span style={{ color: '#ff6666', fontWeight: '600', textDecoration: 'underline' }}>Resend email</span></>
+                  <span>Resend confirmation email</span>
                 )}
               </button>
 
+              {resendSent && (
+                <div className="auth-confirm-status auth-confirm-status--success" role="status">
+                  <CheckCircle2 size={15} aria-hidden="true" />
+                  <span>Confirmation email sent again.</span>
+                </div>
+              )}
+
+              {resendError && (
+                <div className="auth-confirm-status auth-confirm-status--error" role="alert">
+                  <AlertCircle size={15} aria-hidden="true" />
+                  <span>{resendError}</span>
+                </div>
+              )}
+
               <button
                 type="button"
+                className="auth-confirm-footer-btn"
                 onClick={() => {
                   setUnconfirmedEmail(null)
+                  setResendError('')
                   handleSwitchTab('signin')
                 }}
-                style={{
-                  background: 'none',
-                  border: 'none',
-                  color: '#6b7280',
-                  fontSize: '12px',
-                  cursor: 'pointer',
-                  marginTop: '4px',
-                  textDecoration: 'underline',
-                }}
               >
-                Return to Sign In
+                <ArrowLeft size={14} aria-hidden="true" />
+                <span>Back to sign in</span>
               </button>
             </div>
           </div>
         ) : resetEmailSentTo ? (
           /* 2. Forgot Password Email Sent Confirmation Screen */
-          <div style={{ padding: '36px 28px 32px', textAlign: 'center' }}>
-            <div
-              style={{
-                width: '64px',
-                height: '64px',
-                borderRadius: '50%',
-                backgroundColor: 'rgba(229, 0, 0, 0.15)',
-                border: '1px solid rgba(229, 0, 0, 0.35)',
-                boxShadow: '0 0 30px rgba(229, 0, 0, 0.25)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                margin: '0 auto 20px',
-                color: '#ff4d4d',
-              }}
-            >
-              <KeyRound size={30} />
+          <div className="auth-confirm-view">
+            <div className="auth-confirm-envelope" aria-hidden="true">
+              <KeyRound size={26} />
             </div>
 
-            <h3 style={{ margin: '0 0 8px', fontSize: '20px', fontWeight: '800', color: '#ffffff', letterSpacing: '-0.3px' }}>
-              Password Reset Link Sent
-            </h3>
-            <p style={{ margin: '0 0 16px', fontSize: '13.5px', color: '#a7abb5', lineHeight: '1.5' }}>
-              We've sent a secure password reset link to:
-            </p>
-            <div
-              style={{
-                display: 'inline-block',
-                backgroundColor: 'rgba(255, 255, 255, 0.06)',
-                border: '1px solid rgba(255, 255, 255, 0.14)',
-                borderRadius: '8px',
-                padding: '8px 16px',
-                fontSize: '14px',
-                fontWeight: '600',
-                color: '#f5f5f2',
-                marginBottom: '20px',
-                wordBreak: 'break-all',
-              }}
-            >
-              {resetEmailSentTo}
+            <div className="auth-confirm-copy">
+              <h3 className="auth-confirm-title">Password reset link sent</h3>
+              <p className="auth-confirm-subtitle">We sent a reset link to</p>
             </div>
 
-            <p style={{ margin: '0 0 24px', fontSize: '12.5px', color: '#8e95a5', lineHeight: '1.5' }}>
-              Click the link in the Cineforge email to set a new password. The link will expire shortly for security.
+            <div className="auth-confirm-email-pill">{resetEmailSentTo}</div>
+
+            <p className="auth-confirm-body">
+              Click the link in the email from Cineforge to choose a new password.
             </p>
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            <div className="auth-confirm-actions">
               <a
-                href={resetEmailSentTo.includes('@gmail.') ? 'https://mail.google.com' : `mailto:${resetEmailSentTo}`}
+                className="auth-confirm-primary"
+                href={
+                  /@(?:gmail|googlemail)\./i.test(resetEmailSentTo)
+                    ? 'https://mail.google.com'
+                    : `mailto:${resetEmailSentTo}`
+                }
                 target="_blank"
                 rel="noopener noreferrer"
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: '8px',
-                  width: '100%',
-                  padding: '12px',
-                  backgroundColor: '#E50000',
-                  color: '#ffffff',
-                  borderRadius: '8px',
-                  fontSize: '14px',
-                  fontWeight: '700',
-                  textDecoration: 'none',
-                  boxShadow: '0 4px 14px rgba(229, 0, 0, 0.4)',
-                  transition: 'all 0.2s ease',
-                  boxSizing: 'border-box',
-                }}
               >
-                <ExternalLink size={15} />
-                {resetEmailSentTo.includes('@gmail.') ? 'Open Gmail' : 'Open Email App'}
+                <ExternalLink size={16} aria-hidden="true" />
+                <span>
+                  {/@(?:gmail|googlemail)\./i.test(resetEmailSentTo)
+                    ? 'Open Gmail'
+                    : 'Open Email App'}
+                </span>
               </a>
 
               <button
                 type="button"
+                className="auth-confirm-footer-btn"
                 onClick={() => {
                   setResetEmailSentTo(null)
                   handleSwitchTab('signin')
                 }}
-                style={{
-                  background: 'none',
-                  border: 'none',
-                  color: '#6b7280',
-                  fontSize: '12px',
-                  cursor: 'pointer',
-                  marginTop: '4px',
-                  textDecoration: 'underline',
-                }}
               >
-                Return to Sign In
+                <ArrowLeft size={14} aria-hidden="true" />
+                <span>Back to sign in</span>
               </button>
             </div>
           </div>
@@ -536,49 +457,22 @@ export default function AuthModal({ isOpen, onClose }) {
           <>
             {/* Tab switchers (only visible for signin and signup) */}
             {(activeTab === 'signin' || activeTab === 'signup') && (
-              <div
-                style={{
-                  display: 'flex',
-                  padding: '4px',
-                  margin: '20px 28px 0',
-                  backgroundColor: 'rgba(255, 255, 255, 0.04)',
-                  borderRadius: '10px',
-                  border: '1px solid rgba(255, 255, 255, 0.06)',
-                }}
-              >
+              <div className="auth-tabs" role="tablist" aria-label="Account mode">
                 <button
                   type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'signin'}
+                  className={`auth-tab ${activeTab === 'signin' ? 'auth-tab--active' : ''}`}
                   onClick={() => handleSwitchTab('signin')}
-                  style={{
-                    flex: 1,
-                    padding: '10px',
-                    border: 'none',
-                    borderRadius: '8px',
-                    fontSize: '13px',
-                    fontWeight: '600',
-                    cursor: 'pointer',
-                    transition: 'all 0.2s ease',
-                    backgroundColor: activeTab === 'signin' ? '#E50000' : 'transparent',
-                    color: activeTab === 'signin' ? '#ffffff' : '#8e95a5',
-                  }}
                 >
                   Sign In
                 </button>
                 <button
                   type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'signup'}
+                  className={`auth-tab ${activeTab === 'signup' ? 'auth-tab--active' : ''}`}
                   onClick={() => handleSwitchTab('signup')}
-                  style={{
-                    flex: 1,
-                    padding: '10px',
-                    border: 'none',
-                    borderRadius: '8px',
-                    fontSize: '13px',
-                    fontWeight: '600',
-                    cursor: 'pointer',
-                    transition: 'all 0.2s ease',
-                    backgroundColor: activeTab === 'signup' ? '#E50000' : 'transparent',
-                    color: activeTab === 'signup' ? '#ffffff' : '#8e95a5',
-                  }}
                 >
                   Create Account
                 </button>
@@ -587,98 +481,50 @@ export default function AuthModal({ isOpen, onClose }) {
 
             {/* Back button for Forgot Password & Update Password views */}
             {(activeTab === 'forgot' || activeTab === 'update_password') && (
-              <div style={{ padding: '16px 28px 0' }}>
+              <div className="auth-back-wrap">
                 <button
                   type="button"
+                  className="auth-back-btn"
                   onClick={() => handleSwitchTab('signin')}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '6px',
-                    background: 'none',
-                    border: 'none',
-                    color: '#8e95a5',
-                    fontSize: '12.5px',
-                    cursor: 'pointer',
-                    padding: '4px 0',
-                    transition: 'color 0.2s',
-                  }}
                 >
-                  <ArrowLeft size={14} />
-                  <span>Back to Sign In</span>
+                  <ArrowLeft size={14} aria-hidden="true" />
+                  <span>Back to sign in</span>
                 </button>
               </div>
             )}
 
             {/* Form Body */}
-            <form onSubmit={handleSubmit} style={{ padding: '24px 28px' }}>
+            <form className="auth-form" onSubmit={handleSubmit}>
               {error && (
-                <div
-                  style={{
-                    marginBottom: '16px',
-                    padding: '12px 14px',
-                    backgroundColor: 'rgba(229, 0, 0, 0.12)',
-                    border: '1px solid rgba(229, 0, 0, 0.3)',
-                    borderRadius: '8px',
-                    display: 'flex',
-                    alignItems: 'flex-start',
-                    gap: '10px',
-                    color: '#ff6666',
-                    fontSize: '13px',
-                    lineHeight: '1.4',
-                  }}
-                >
-                  <AlertCircle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+                <div className="auth-alert auth-alert--error" role="alert">
+                  <AlertCircle size={16} style={{ flexShrink: 0, marginTop: '2px' }} aria-hidden="true" />
                   <div>{error}</div>
                 </div>
               )}
 
               {successMsg && (
-                <div
-                  style={{
-                    marginBottom: '16px',
-                    padding: '12px 14px',
-                    backgroundColor: 'rgba(16, 185, 129, 0.12)',
-                    border: '1px solid rgba(16, 185, 129, 0.3)',
-                    borderRadius: '8px',
-                    display: 'flex',
-                    alignItems: 'flex-start',
-                    gap: '10px',
-                    color: '#34d399',
-                    fontSize: '13px',
-                    lineHeight: '1.4',
-                  }}
-                >
-                  <CheckCircle2 size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+                <div className="auth-alert auth-alert--success" role="status">
+                  <CheckCircle2 size={16} style={{ flexShrink: 0, marginTop: '2px' }} aria-hidden="true" />
                   <div>{successMsg}</div>
                 </div>
               )}
 
               {/* 1. Full Name (Sign Up only) */}
               {activeTab === 'signup' && (
-                <div style={{ marginBottom: '16px' }}>
-                  <label style={{ display: 'block', fontSize: '12px', fontWeight: '500', color: '#c5c9d3', marginBottom: '6px' }}>
+                <div className="auth-field">
+                  <label className="auth-label" htmlFor="auth-full-name">
                     Full Name
                   </label>
-                  <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
-                    <User size={16} style={{ position: 'absolute', left: '12px', color: '#6b7280' }} />
+                  <div className="auth-input-wrap">
+                    <User size={16} className="auth-input-icon" aria-hidden="true" />
                     <input
+                      id="auth-full-name"
+                      className="auth-input"
                       type="text"
                       required
                       placeholder="Enter your full name"
                       value={fullName}
                       onChange={(e) => setFullName(e.target.value)}
-                      style={{
-                        width: '100%',
-                        padding: '10px 12px 10px 38px',
-                        backgroundColor: 'rgba(255, 255, 255, 0.05)',
-                        border: '1px solid rgba(255, 255, 255, 0.12)',
-                        borderRadius: '8px',
-                        color: '#ffffff',
-                        fontSize: '14px',
-                        outline: 'none',
-                        transition: 'border-color 0.2s',
-                      }}
                     />
                   </div>
                 </div>
@@ -686,28 +532,20 @@ export default function AuthModal({ isOpen, onClose }) {
 
               {/* 2. Email Address (Sign In, Sign Up, and Forgot Password) */}
               {(activeTab === 'signin' || activeTab === 'signup' || activeTab === 'forgot') && (
-                <div style={{ marginBottom: '16px' }}>
-                  <label style={{ display: 'block', fontSize: '12px', fontWeight: '500', color: '#c5c9d3', marginBottom: '6px' }}>
+                <div className="auth-field">
+                  <label className="auth-label" htmlFor="auth-email">
                     Email Address
                   </label>
-                  <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
-                    <Mail size={16} style={{ position: 'absolute', left: '12px', color: '#6b7280' }} />
+                  <div className="auth-input-wrap">
+                    <Mail size={16} className="auth-input-icon" aria-hidden="true" />
                     <input
+                      id="auth-email"
+                      className="auth-input"
                       type="email"
                       required
                       placeholder="Enter your email address"
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
-                      style={{
-                        width: '100%',
-                        padding: '10px 12px 10px 38px',
-                        backgroundColor: 'rgba(255, 255, 255, 0.05)',
-                        border: '1px solid rgba(255, 255, 255, 0.12)',
-                        borderRadius: '8px',
-                        color: '#ffffff',
-                        fontSize: '14px',
-                        outline: 'none',
-                      }}
                     />
                   </div>
                 </div>
@@ -715,48 +553,31 @@ export default function AuthModal({ isOpen, onClose }) {
 
               {/* 3. Password (Sign In and Sign Up) */}
               {(activeTab === 'signin' || activeTab === 'signup') && (
-                <div style={{ marginBottom: activeTab === 'signup' ? '16px' : '24px' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
-                    <label style={{ fontSize: '12px', fontWeight: '500', color: '#c5c9d3' }}>
+                <div className="auth-field">
+                  <div className="auth-field-header">
+                    <label className="auth-label" htmlFor="auth-password">
                       Password
                     </label>
                     {activeTab === 'signin' && (
                       <button
                         type="button"
+                        className="auth-link-inline"
                         onClick={() => handleSwitchTab('forgot')}
-                        style={{
-                          background: 'none',
-                          border: 'none',
-                          color: '#ff6666',
-                          fontSize: '11.5px',
-                          fontWeight: '500',
-                          cursor: 'pointer',
-                          padding: 0,
-                          textDecoration: 'underline',
-                        }}
                       >
                         Forgot password?
                       </button>
                     )}
                   </div>
-                  <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
-                    <Lock size={16} style={{ position: 'absolute', left: '12px', color: '#6b7280' }} />
+                  <div className="auth-input-wrap">
+                    <Lock size={16} className="auth-input-icon" aria-hidden="true" />
                     <input
+                      id="auth-password"
+                      className="auth-input"
                       type="password"
                       required
                       placeholder="••••••••"
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
-                      style={{
-                        width: '100%',
-                        padding: '10px 12px 10px 38px',
-                        backgroundColor: 'rgba(255, 255, 255, 0.05)',
-                        border: '1px solid rgba(255, 255, 255, 0.12)',
-                        borderRadius: '8px',
-                        color: '#ffffff',
-                        fontSize: '14px',
-                        outline: 'none',
-                      }}
                     />
                   </div>
                 </div>
@@ -764,28 +585,20 @@ export default function AuthModal({ isOpen, onClose }) {
 
               {/* 4. Confirm Password (Sign Up only) */}
               {activeTab === 'signup' && (
-                <div style={{ marginBottom: '24px' }}>
-                  <label style={{ display: 'block', fontSize: '12px', fontWeight: '500', color: '#c5c9d3', marginBottom: '6px' }}>
+                <div className="auth-field">
+                  <label className="auth-label" htmlFor="auth-confirm-password">
                     Confirm Password
                   </label>
-                  <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
-                    <Lock size={16} style={{ position: 'absolute', left: '12px', color: '#6b7280' }} />
+                  <div className="auth-input-wrap">
+                    <Lock size={16} className="auth-input-icon" aria-hidden="true" />
                     <input
+                      id="auth-confirm-password"
+                      className="auth-input"
                       type="password"
                       required
                       placeholder="••••••••"
                       value={confirmPassword}
                       onChange={(e) => setConfirmPassword(e.target.value)}
-                      style={{
-                        width: '100%',
-                        padding: '10px 12px 10px 38px',
-                        backgroundColor: 'rgba(255, 255, 255, 0.05)',
-                        border: '1px solid rgba(255, 255, 255, 0.12)',
-                        borderRadius: '8px',
-                        color: '#ffffff',
-                        fontSize: '14px',
-                        outline: 'none',
-                      }}
                     />
                   </div>
                 </div>
@@ -794,54 +607,38 @@ export default function AuthModal({ isOpen, onClose }) {
               {/* 5. Update Password Fields (from recovery link) */}
               {activeTab === 'update_password' && (
                 <>
-                  <div style={{ marginBottom: '16px' }}>
-                    <label style={{ display: 'block', fontSize: '12px', fontWeight: '500', color: '#c5c9d3', marginBottom: '6px' }}>
+                  <div className="auth-field">
+                    <label className="auth-label" htmlFor="auth-new-password">
                       New Password
                     </label>
-                    <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
-                      <Lock size={16} style={{ position: 'absolute', left: '12px', color: '#6b7280' }} />
+                    <div className="auth-input-wrap">
+                      <Lock size={16} className="auth-input-icon" aria-hidden="true" />
                       <input
+                        id="auth-new-password"
+                        className="auth-input"
                         type="password"
                         required
                         placeholder="••••••••"
                         value={newPassword}
                         onChange={(e) => setNewPassword(e.target.value)}
-                        style={{
-                          width: '100%',
-                          padding: '10px 12px 10px 38px',
-                          backgroundColor: 'rgba(255, 255, 255, 0.05)',
-                          border: '1px solid rgba(255, 255, 255, 0.12)',
-                          borderRadius: '8px',
-                          color: '#ffffff',
-                          fontSize: '14px',
-                          outline: 'none',
-                        }}
                       />
                     </div>
                   </div>
 
-                  <div style={{ marginBottom: '24px' }}>
-                    <label style={{ display: 'block', fontSize: '12px', fontWeight: '500', color: '#c5c9d3', marginBottom: '6px' }}>
+                  <div className="auth-field">
+                    <label className="auth-label" htmlFor="auth-confirm-new-password">
                       Confirm New Password
                     </label>
-                    <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
-                      <Lock size={16} style={{ position: 'absolute', left: '12px', color: '#6b7280' }} />
+                    <div className="auth-input-wrap">
+                      <Lock size={16} className="auth-input-icon" aria-hidden="true" />
                       <input
+                        id="auth-confirm-new-password"
+                        className="auth-input"
                         type="password"
                         required
                         placeholder="••••••••"
                         value={confirmNewPassword}
                         onChange={(e) => setConfirmNewPassword(e.target.value)}
-                        style={{
-                          width: '100%',
-                          padding: '10px 12px 10px 38px',
-                          backgroundColor: 'rgba(255, 255, 255, 0.05)',
-                          border: '1px solid rgba(255, 255, 255, 0.12)',
-                          borderRadius: '8px',
-                          color: '#ffffff',
-                          fontSize: '14px',
-                          outline: 'none',
-                        }}
                       />
                     </div>
                   </div>
@@ -849,31 +646,10 @@ export default function AuthModal({ isOpen, onClose }) {
               )}
 
               {/* Submit Button */}
-              <button
-                type="submit"
-                disabled={loading}
-                style={{
-                  width: '100%',
-                  padding: '12px',
-                  backgroundColor: '#E50000',
-                  color: '#ffffff',
-                  border: 'none',
-                  borderRadius: '8px',
-                  fontSize: '14px',
-                  fontWeight: '600',
-                  cursor: loading ? 'not-allowed' : 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: '8px',
-                  boxShadow: '0 4px 12px rgba(229, 0, 0, 0.35)',
-                  transition: 'background-color 0.2s, opacity 0.2s',
-                  opacity: loading ? 0.75 : 1,
-                }}
-              >
+              <button type="submit" className="auth-submit-btn" disabled={loading}>
                 {loading ? (
                   <>
-                    <Loader2 size={18} className="animate-spin" />
+                    <Loader2 size={17} className="animate-spin" aria-hidden="true" />
                     <span>
                       {activeTab === 'signin'
                         ? 'Signing In...'
@@ -898,21 +674,14 @@ export default function AuthModal({ isOpen, onClose }) {
               </button>
 
               {/* Bottom Switcher */}
-              <div style={{ marginTop: '18px', textAlign: 'center', fontSize: '13px', color: '#8e95a5' }}>
+              <div className="auth-footer-switch">
                 {activeTab === 'signin' ? (
                   <span>
                     Don't have an account?{' '}
                     <button
                       type="button"
+                      className="auth-footer-link"
                       onClick={() => handleSwitchTab('signup')}
-                      style={{
-                        background: 'transparent',
-                        border: 'none',
-                        color: '#E50000',
-                        fontWeight: '600',
-                        cursor: 'pointer',
-                        textDecoration: 'underline',
-                      }}
                     >
                       Create one now
                     </button>
@@ -922,15 +691,8 @@ export default function AuthModal({ isOpen, onClose }) {
                     Already have an account?{' '}
                     <button
                       type="button"
+                      className="auth-footer-link"
                       onClick={() => handleSwitchTab('signin')}
-                      style={{
-                        background: 'transparent',
-                        border: 'none',
-                        color: '#E50000',
-                        fontWeight: '600',
-                        cursor: 'pointer',
-                        textDecoration: 'underline',
-                      }}
                     >
                       Sign in here
                     </button>
@@ -940,15 +702,8 @@ export default function AuthModal({ isOpen, onClose }) {
                     Remembered your password?{' '}
                     <button
                       type="button"
+                      className="auth-footer-link"
                       onClick={() => handleSwitchTab('signin')}
-                      style={{
-                        background: 'transparent',
-                        border: 'none',
-                        color: '#E50000',
-                        fontWeight: '600',
-                        cursor: 'pointer',
-                        textDecoration: 'underline',
-                      }}
                     >
                       Sign in
                     </button>

@@ -7,8 +7,9 @@ use axum::{
 use std::sync::Arc;
 
 use crate::models::telegram::{
-    CodeLoginRequest, PasswordLoginRequest, PhoneLoginRequest, TelegramAuthActionResponse,
-    TelegramAuthStatusResponse, TelegramQrResponse,
+    CodeLoginRequest, DisconnectAccountRequest, PasswordLoginRequest, PhoneLoginRequest,
+    ReconnectAccountRequest, SetOwnerRequest, SwitchAccountRequest, TelegramAccountsListResponse,
+    TelegramAuthActionResponse, TelegramAuthStatusResponse, TelegramQrResponse,
 };
 use crate::services::bot_provisioning::BotProvisioningService;
 use crate::services::streamer_sidecar::StreamerSidecarService;
@@ -46,6 +47,10 @@ pub fn create_telegram_auth_router_with_services(
 
     Router::new()
         .route("/status", get(get_auth_status))
+        .route("/accounts", get(list_accounts))
+        .route("/accounts/switch", post(switch_account))
+        .route("/accounts/reconnect", post(reconnect_account))
+        .route("/owner", post(set_owner))
         .route("/qr/start", post(start_qr))
         .route("/qr/check", get(check_qr))
         .route("/phone", post(request_phone_code))
@@ -212,14 +217,118 @@ async fn submit_password(
 
 async fn disconnect(
     State(state): State<TelegramAuthState>,
+    payload: Option<Json<DisconnectAccountRequest>>,
 ) -> Result<Json<TelegramAuthActionResponse>, (StatusCode, Json<serde_json::Value>)> {
-    // 1. Terminate running Go streamer sidecar process and clear saved streamer session
-    let _ = state.sidecar.clear_saved_session().await;
-    // 2. Clear runtime personal bot tokens from memory
+    let req = payload.map(|p| p.0).unwrap_or_default();
+    let active_before = state
+        .auth
+        .get_status()
+        .await
+        .ok()
+        .and_then(|s| s.active_account_id);
+
+    let disconnecting_active = req.remove_all
+        || req.account_id.is_none()
+        || req.account_id.as_deref() == active_before.as_deref();
+
+    if disconnecting_active {
+        let _ = state.sidecar.clear_saved_session().await;
+        state.provisioning.clear_runtime_tokens().await;
+    }
+
+    match state
+        .auth
+        .disconnect_account(req.account_id.as_deref(), req.remove_all)
+        .await
+    {
+        Ok(res) => {
+            if res.status == "connected" && disconnecting_active {
+                crate::services::streamer_sidecar::spawn_streamer_warmup(
+                    Arc::clone(&state.auth),
+                    Arc::clone(&state.provisioning),
+                    Arc::clone(&state.sidecar),
+                );
+            }
+            Ok(Json(res))
+        }
+        Err(err) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "status": "error",
+                "message": err
+            })),
+        )),
+    }
+}
+
+async fn list_accounts(
+    State(state): State<TelegramAuthState>,
+) -> Json<TelegramAccountsListResponse> {
+    Json(state.auth.list_accounts().await)
+}
+
+async fn switch_account(
+    State(state): State<TelegramAuthState>,
+    Json(payload): Json<SwitchAccountRequest>,
+) -> Result<Json<TelegramAuthActionResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let _ = state.sidecar.stop().await;
     state.provisioning.clear_runtime_tokens().await;
-    // 3. Disconnect user session and wipe session file (retaining durable bot mapping)
-    match state.auth.disconnect().await {
-        Ok(res) => Ok(Json(res)),
+
+    match state.auth.switch_account(&payload.account_id).await {
+        Ok(res) => {
+            if res.status == "connected" {
+                crate::services::streamer_sidecar::spawn_streamer_warmup(
+                    Arc::clone(&state.auth),
+                    Arc::clone(&state.provisioning),
+                    Arc::clone(&state.sidecar),
+                );
+            }
+            Ok(Json(res))
+        }
+        Err(err) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "status": "error",
+                "message": err
+            })),
+        )),
+    }
+}
+
+async fn reconnect_account(
+    State(state): State<TelegramAuthState>,
+    Json(payload): Json<ReconnectAccountRequest>,
+) -> Result<Json<TelegramAuthActionResponse>, (StatusCode, Json<serde_json::Value>)> {
+    switch_account(
+        State(state),
+        Json(SwitchAccountRequest {
+            account_id: payload.account_id,
+        }),
+    )
+    .await
+}
+
+async fn set_owner(
+    State(state): State<TelegramAuthState>,
+    Json(payload): Json<SetOwnerRequest>,
+) -> Result<Json<TelegramAuthStatusResponse>, (StatusCode, Json<serde_json::Value>)> {
+    // Clear in-memory streamer/tokens when switching or signing out of Cineforge;
+    // never delete local encrypted Telegram session files on disk.
+    let _ = state.sidecar.stop().await;
+    state.provisioning.clear_runtime_tokens().await;
+
+    match state.auth.set_owner(payload.owner_id).await {
+        Ok(mut status) => {
+            if status.connected {
+                status.personal_bot = state.provisioning.get_personal_bot_info().await;
+                crate::services::streamer_sidecar::spawn_streamer_warmup(
+                    Arc::clone(&state.auth),
+                    Arc::clone(&state.provisioning),
+                    Arc::clone(&state.sidecar),
+                );
+            }
+            Ok(Json(status))
+        }
         Err(err) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({

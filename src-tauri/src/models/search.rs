@@ -63,6 +63,16 @@ pub struct SearchCandidate {
     pub playback_mode: String,
     pub compatibility_reason: Option<String>,
     pub page_number: i64,
+    #[serde(default)]
+    pub media_type: Option<String>,
+    #[serde(default)]
+    pub original_filename: Option<String>,
+    #[serde(default)]
+    pub season: Option<u32>,
+    #[serde(default)]
+    pub episode: Option<u32>,
+    #[serde(default)]
+    pub episode_title: Option<String>,
 }
 
 /// Pagination information extracted from bot responses.
@@ -133,4 +143,78 @@ pub struct SearchSuggestionItem {
 pub struct SearchSuggestionsResponse {
     pub query: String,
     pub suggestions: Vec<SearchSuggestionItem>,
+}
+
+/// Interactive step stage for the `@hosicocat3bot` TV bot flow.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TvStepKind {
+    ShowMatch,
+    Language,
+    Season,
+    Quality,
+    Selection,
+    Episodes,
+}
+
+/// Selectable inline option returned by the TV bot for the current step.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TvStepOption {
+    pub label: String,
+    pub callback_data: Option<String>,
+    pub url: Option<String>,
+}
+
+/// Request to advance the active TV bot session by clicking one inline button.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TvStepRequest {
+    pub tv_session_id: String,
+    pub step_message_id: i64,
+    pub callback_data: String,
+}
+
+/// Request to deliver a specific episode from a saved TV search session.
+/// Intentionally omits `source_bot` / `source_message_id` so the frontend cannot
+/// supply arbitrary Telegram targets.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TvDeliverRequest {
+    pub tv_session_id: String,
+    pub candidate_id: String,
+}
+
+/// Unified response for `/api/tv/search` and `/api/tv/step`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TvBotStepResponse {
+    pub tv_session_id: String,
+    pub step: TvStepKind,
+    pub step_message_id: i64,
+    pub prompt: String,
+    #[serde(default)]
+    pub options: Vec<TvStepOption>,
+    #[serde(default)]
+    pub episodes: Vec<SearchCandidate>,
+    #[serde(default)]
+    pub episodes_pending: bool,
+    #[serde(default)]
+    pub episodes_partial: bool,
+    #[serde(default)]
+    pub cursor_msg_id: i64,
+    pub pagination: Option<SearchPaginationInfo>,
+    pub channel_requirement: Option<ChannelRequirement>,
+}
+
+/// Incremental episode polling response for `/api/tv/episodes`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TvEpisodesPollResponse {
+    pub tv_session_id: String,
+    #[serde(default)]
+    pub episodes: Vec<SearchCandidate>,
+    #[serde(default)]
+    pub episodes_pending: bool,
+    #[serde(default)]
+    pub episodes_partial: bool,
+    #[serde(default)]
+    pub cursor_msg_id: i64,
+    pub pagination: Option<SearchPaginationInfo>,
+    pub channel_requirement: Option<ChannelRequirement>,
 }

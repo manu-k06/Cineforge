@@ -1,5 +1,64 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::RwLock;
+
+static ACTIVE_SCOPE: RwLock<(String, Option<String>)> = RwLock::new((String::new(), None));
+
+pub fn sanitize_scope_segment(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "guest".to_string();
+    }
+    trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+pub fn set_active_storage_scope(owner_id: Option<&str>, account_id: Option<&str>) {
+    if let Ok(mut guard) = ACTIVE_SCOPE.write() {
+        let owner = owner_id.map(sanitize_scope_segment).unwrap_or_default();
+        let account = account_id.map(sanitize_scope_segment);
+        *guard = (owner, account);
+    }
+}
+
+pub fn get_active_storage_scope() -> (String, Option<String>) {
+    if let Ok(guard) = ACTIVE_SCOPE.read() {
+        let owner = if guard.0.is_empty() {
+            "guest".to_string()
+        } else {
+            guard.0.clone()
+        };
+        (owner, guard.1.clone())
+    } else {
+        ("guest".to_string(), None)
+    }
+}
+
+pub fn get_owner_accounts_dir(owner_id: &str) -> PathBuf {
+    get_storage_dir()
+        .join("telegram_accounts")
+        .join(sanitize_scope_segment(owner_id))
+}
+
+pub fn get_account_dir(owner_id: &str, account_id: &str) -> PathBuf {
+    get_owner_accounts_dir(owner_id).join(sanitize_scope_segment(account_id))
+}
+
+pub fn get_registry_file_path(owner_id: &str) -> PathBuf {
+    get_owner_accounts_dir(owner_id).join("registry.enc")
+}
+
+pub fn get_account_session_file_path(owner_id: &str, account_id: &str) -> PathBuf {
+    get_account_dir(owner_id, account_id).join("session.enc")
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
@@ -21,8 +80,19 @@ pub fn get_storage_dir() -> PathBuf {
     }
 }
 
-/// Returns the path to the encrypted Telegram session file.
+/// Returns the path to the encrypted Telegram session file for the active scope
+/// (or legacy `%APPDATA%\Cineforge\telegram_session.enc` when no scoped account is active).
 pub fn get_session_file_path() -> PathBuf {
+    let (owner, account_opt) = get_active_storage_scope();
+    if let Some(account_id) = account_opt {
+        get_account_session_file_path(&owner, &account_id)
+    } else {
+        get_storage_dir().join("telegram_session.enc")
+    }
+}
+
+/// Returns the legacy single-session file path `%APPDATA%\Cineforge\telegram_session.enc`.
+pub fn get_legacy_session_file_path() -> PathBuf {
     get_storage_dir().join("telegram_session.enc")
 }
 
@@ -156,13 +226,116 @@ mod dpapi {
     }
 }
 
-/// Encrypts and writes the session data to `%APPDATA%\Cineforge\telegram_session.enc`.
-pub fn save_encrypted_session(session_bytes: &[u8]) -> Result<(), StorageError> {
-    let dir = get_storage_dir();
+/// Encrypts and writes the session data for a specific owner + account.
+pub fn save_account_session(owner_id: &str, account_id: &str, session_bytes: &[u8]) -> Result<(), StorageError> {
+    let dir = get_account_dir(owner_id, account_id);
     fs::create_dir_all(&dir)?;
+    let ciphertext = dpapi::encrypt(session_bytes)?;
+    fs::write(get_account_session_file_path(owner_id, account_id), ciphertext)?;
+    Ok(())
+}
+
+/// Loads and decrypts the session data for a specific owner + account.
+pub fn load_account_session(owner_id: &str, account_id: &str) -> Result<Option<Vec<u8>>, StorageError> {
+    let path = get_account_session_file_path(owner_id, account_id);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let ciphertext = fs::read(path)?;
+    if ciphertext.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(dpapi::decrypt(&ciphertext)?))
+}
+
+/// Encrypts and writes the encrypted account registry for a Cineforge user.
+pub fn save_account_registry(owner_id: &str, registry_bytes: &[u8]) -> Result<(), StorageError> {
+    let dir = get_owner_accounts_dir(owner_id);
+    fs::create_dir_all(&dir)?;
+    let ciphertext = dpapi::encrypt(registry_bytes)?;
+    fs::write(get_registry_file_path(owner_id), ciphertext)?;
+    Ok(())
+}
+
+/// Loads and decrypts the encrypted account registry for a Cineforge user.
+pub fn load_account_registry(owner_id: &str) -> Result<Option<Vec<u8>>, StorageError> {
+    let path = get_registry_file_path(owner_id);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let ciphertext = fs::read(path)?;
+    if ciphertext.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(dpapi::decrypt(&ciphertext)?))
+}
+
+/// Deletes only a single Telegram account directory for the given Cineforge user.
+pub fn delete_account_dir(owner_id: &str, account_id: &str) -> Result<(), StorageError> {
+    let dir = get_account_dir(owner_id, account_id);
+    if dir.exists() {
+        fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+/// Deletes all Telegram accounts and registry for the given Cineforge user.
+pub fn delete_all_owner_accounts(owner_id: &str) -> Result<(), StorageError> {
+    let dir = get_owner_accounts_dir(owner_id);
+    if dir.exists() {
+        fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+/// Safely migrates legacy `%APPDATA%\Cineforge\telegram_session.enc` (and `telegram_bot.enc` / `streamer_session.enc`)
+/// into `telegram_accounts\<owner_id>\legacy_migrated\`, renaming the legacy file to `.migrated` only after copy succeeds.
+pub fn migrate_legacy_single_session(owner_id: &str, account_id: &str) -> Result<bool, StorageError> {
+    let legacy_session = get_legacy_session_file_path();
+    if !legacy_session.exists() {
+        return Ok(false);
+    }
+
+    let ciphertext = fs::read(&legacy_session)?;
+    if ciphertext.is_empty() {
+        return Ok(false);
+    }
+    // Verify it can be decrypted before migrating
+    let plaintext = dpapi::decrypt(&ciphertext)?;
+    save_account_session(owner_id, account_id, &plaintext)?;
+
+    let account_dir = get_account_dir(owner_id, account_id);
+    let legacy_bot = get_storage_dir().join("telegram_bot.enc");
+    if legacy_bot.exists() {
+        if let Ok(bot_bytes) = fs::read(&legacy_bot) {
+            if !bot_bytes.is_empty() {
+                let _ = fs::write(account_dir.join("bot.enc"), bot_bytes);
+            }
+        }
+    }
+
+    let legacy_streamer = get_storage_dir().join("streamer_session.enc");
+    if legacy_streamer.exists() {
+        if let Ok(st_bytes) = fs::read(&legacy_streamer) {
+            if !st_bytes.is_empty() {
+                let _ = fs::write(account_dir.join("streamer_session.enc"), st_bytes);
+            }
+        }
+    }
+
+    let migrated_marker = get_storage_dir().join("telegram_session.enc.migrated");
+    let _ = fs::rename(&legacy_session, migrated_marker);
+    Ok(true)
+}
+
+/// Encrypts and writes the session data to the active session path.
+pub fn save_encrypted_session(session_bytes: &[u8]) -> Result<(), StorageError> {
+    let session_file = get_session_file_path();
+    if let Some(parent) = session_file.parent() {
+        fs::create_dir_all(parent)?;
+    }
 
     let ciphertext = dpapi::encrypt(session_bytes)?;
-    let session_file = get_session_file_path();
     fs::write(session_file, ciphertext)?;
     Ok(())
 }
@@ -193,9 +366,14 @@ pub fn delete_session() -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Returns the path to the encrypted personal bot mapping file.
+/// Returns the path to the encrypted personal bot mapping file for the active scope.
 pub fn get_bot_mapping_file_path() -> PathBuf {
-    get_storage_dir().join("telegram_bot.enc")
+    let (owner, account_opt) = get_active_storage_scope();
+    if let Some(account_id) = account_opt {
+        get_account_dir(&owner, &account_id).join("bot.enc")
+    } else {
+        get_storage_dir().join("telegram_bot.enc")
+    }
 }
 
 /// Checks whether an encrypted session file currently exists on disk.
@@ -205,11 +383,11 @@ pub fn has_session() -> bool {
 
 /// Encrypts and writes the durable bot mapping to `%APPDATA%\Cineforge\telegram_bot.enc`.
 pub fn save_encrypted_bot_mapping(mapping_bytes: &[u8]) -> Result<(), StorageError> {
-    let dir = get_storage_dir();
-    fs::create_dir_all(&dir)?;
-
     let ciphertext = dpapi::encrypt(mapping_bytes)?;
     let bot_file = get_bot_mapping_file_path();
+    if let Some(parent) = bot_file.parent() {
+        fs::create_dir_all(parent)?;
+    }
     fs::write(bot_file, ciphertext)?;
     Ok(())
 }
@@ -244,9 +422,14 @@ pub fn has_bot_mapping() -> bool {
     get_bot_mapping_file_path().exists()
 }
 
-/// Returns the path to the encrypted Go streamer sidecar session file.
+/// Returns the path to the encrypted Go streamer sidecar session file for the active scope.
 pub fn get_streamer_session_file_path() -> PathBuf {
-    get_storage_dir().join("streamer_session.enc")
+    let (owner, account_opt) = get_active_storage_scope();
+    if let Some(account_id) = account_opt {
+        get_account_dir(&owner, &account_id).join("streamer_session.enc")
+    } else {
+        get_storage_dir().join("streamer_session.enc")
+    }
 }
 
 /// Encrypts and writes the Go streamer SQLite session alongside its bot-token fingerprint
@@ -255,15 +438,17 @@ pub fn save_encrypted_streamer_session(token_fp: u64, session_bytes: &[u8]) -> R
     if session_bytes.is_empty() {
         return Ok(());
     }
-    let dir = get_storage_dir();
-    fs::create_dir_all(&dir)?;
 
     let mut payload = Vec::with_capacity(8 + session_bytes.len());
     payload.extend_from_slice(&token_fp.to_le_bytes());
     payload.extend_from_slice(session_bytes);
 
     let ciphertext = dpapi::encrypt(&payload)?;
-    fs::write(get_streamer_session_file_path(), ciphertext)?;
+    let path = get_streamer_session_file_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, ciphertext)?;
     Ok(())
 }
 

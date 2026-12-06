@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
@@ -24,10 +25,14 @@ pub enum TelegramSearchError {
     General(String),
 }
 
+const SECONDARY_MOVIE_BOT_USERNAME: &str = "MagicMovies1Bot";
+
 /// Unified Telegram Search Service reusing the authenticated user's session.
 pub struct TelegramSearchService {
     auth_service: Arc<TelegramAuthService>,
     default_bot_username: String,
+    movie_bots: Vec<String>,
+    search_seq: AtomicU64,
 }
 
 impl TelegramSearchService {
@@ -38,14 +43,34 @@ impl TelegramSearchService {
             .trim_start_matches('@')
             .to_string();
 
+        let secondary = std::env::var("TELEGRAM_SECONDARY_MOVIE_BOT")
+            .unwrap_or_else(|_| SECONDARY_MOVIE_BOT_USERNAME.to_string())
+            .trim_start_matches('@')
+            .to_string();
+
+        let mut movie_bots = vec![default_bot_username.clone()];
+        if !secondary.is_empty()
+            && !movie_bots
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case(&secondary))
+        {
+            movie_bots.push(secondary);
+        }
+
         Self {
             auth_service,
             default_bot_username,
+            movie_bots,
+            search_seq: AtomicU64::new(0),
         }
     }
 
     pub fn default_bot_username(&self) -> &str {
         &self.default_bot_username
+    }
+
+    pub fn auth_service(&self) -> Arc<TelegramAuthService> {
+        Arc::clone(&self.auth_service)
     }
 
     /// Primary search executor: sends query to the configured bot and parses candidates.
@@ -376,7 +401,7 @@ impl TelegramSearchService {
         })
     }
 
-    /// Real MTProto bot interaction using authenticated Telegram client.
+    /// Real MTProto multi-bot movie search using authenticated Telegram client.
     async fn mtproto_search_movies(
         &self,
         mtproto: &crate::services::telegram_auth::MtprotoTelegramBackend,
@@ -384,14 +409,49 @@ impl TelegramSearchService {
         page: i64,
         _max_pages: i64,
     ) -> Result<SearchResponse, TelegramSearchError> {
+        let my_seq = self.search_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let client = mtproto.get_client().await.map_err(TelegramSearchError::General)?;
-        let is_authed = client.is_authorized().await.map_err(|e| TelegramSearchError::General(e.to_string()))?;
+        let is_authed = client
+            .is_authorized()
+            .await
+            .map_err(|e| TelegramSearchError::General(e.to_string()))?;
         if !is_authed {
             return Err(TelegramSearchError::NotConnected);
         }
 
-        let bot_username = self.default_bot_username.clone();
-        log::info!("Initiating Telegram search for query '{}' via bot @{}", query, bot_username);
+        let futs = self.movie_bots.iter().map(|bot_name| {
+            let client_ref = &client;
+            async move {
+                let res = self
+                    .mtproto_search_single_bot(client_ref, bot_name, query, page, my_seq)
+                    .await;
+                (bot_name.as_str(), res)
+            }
+        });
+
+        let bot_results = futures_util::future::join_all(futs).await;
+        let shuffle_seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64 ^ my_seq)
+            .unwrap_or(my_seq);
+
+        combine_bot_search_results(query, bot_results, shuffle_seed)
+    }
+
+    async fn mtproto_search_single_bot(
+        &self,
+        client: &grammers_client::Client,
+        bot_username: &str,
+        query: &str,
+        page: i64,
+        my_seq: u64,
+    ) -> Result<SearchResponse, TelegramSearchError> {
+        let bot_username = bot_username.to_string();
+        log::info!(
+            "Initiating Telegram search for query '{}' via bot @{}",
+            query,
+            bot_username
+        );
 
         // 1. Resolve bot peer
         let resolved = client
@@ -423,7 +483,32 @@ impl TelegramSearchService {
             },
         };
 
-        // 2. Send search query message to bot in private chat
+        // 2. Capture latest message id baseline before sending so stale messages are ignored
+        let pre_send_max_id: i64 = {
+            let pre_hist_req = grammers_tl_types::functions::messages::GetHistory {
+                peer: bot_peer.clone(),
+                offset_id: 0,
+                offset_date: 0,
+                add_offset: 0,
+                limit: 1,
+                max_id: 0,
+                min_id: 0,
+                hash: 0,
+            };
+            match client.invoke(&pre_hist_req).await {
+                Ok(hist) => extract_messages_from_history(hist)
+                    .into_iter()
+                    .filter_map(|m| match m {
+                        grammers_tl_types::enums::Message::Message(msg) => Some(msg.id as i64),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0),
+                Err(_) => 0,
+            }
+        };
+
+        // Send search query message to bot in private chat
         let random_id = {
             use std::time::SystemTime;
             let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
@@ -455,109 +540,786 @@ impl TelegramSearchService {
             rich_message: None,
         };
 
-        client.invoke(&send_req).await.map_err(|e| {
+        let send_updates = client.invoke(&send_req).await.map_err(|e| {
             TelegramSearchError::General(format!("Failed to send search query to bot: {e}"))
         })?;
+        let sent_msg_id = extract_sent_message_id(&send_updates);
+        let min_msg_id = sent_msg_id.unwrap_or(0).max(pre_send_max_id);
+        log::info!(
+            "[TelegramSearch] stage=query_sent min_msg_id={} has_sent_id={}",
+            min_msg_id,
+            sent_msg_id.is_some()
+        );
 
-        // 3. Poll for the bot's response message with timeout
+        // 3. Poll for the bot's response message with timeout and bounded gate/status grace window
         let poll_start = std::time::Instant::now();
         let timeout_limit = Duration::from_secs(12);
-
-        let mut bot_response_msg: Option<RawBotMessage> = None;
+        let gate_grace_window = Duration::from_secs(6);
+        let mut poll_state = SearchPollState::new(gate_grace_window);
+        let mut final_outcome: Option<ParsedBotOutcome> = None;
 
         while poll_start.elapsed() < timeout_limit {
+            if self.search_seq.load(Ordering::SeqCst) != my_seq {
+                log::info!("[TelegramSearch] stage=superseded seq={}", my_seq);
+                return Err(TelegramSearchError::General(
+                    "Search superseded by a newer request".to_string(),
+                ));
+            }
+
             tokio::time::sleep(Duration::from_millis(800)).await;
+
+            if self.search_seq.load(Ordering::SeqCst) != my_seq {
+                log::info!("[TelegramSearch] stage=superseded seq={}", my_seq);
+                return Err(TelegramSearchError::General(
+                    "Search superseded by a newer request".to_string(),
+                ));
+            }
 
             let history_req = grammers_tl_types::functions::messages::GetHistory {
                 peer: bot_peer.clone(),
                 offset_id: 0,
                 offset_date: 0,
                 add_offset: 0,
-                limit: 5,
+                limit: 8,
                 max_id: 0,
                 min_id: 0,
                 hash: 0,
             };
 
             if let Ok(hist) = client.invoke(&history_req).await {
-                let msgs = match hist {
-                    grammers_tl_types::enums::messages::Messages::Messages(m) => m.messages,
-                    grammers_tl_types::enums::messages::Messages::Slice(s) => s.messages,
-                    grammers_tl_types::enums::messages::Messages::ChannelMessages(c) => c.messages,
-                    grammers_tl_types::enums::messages::Messages::NotModified(_) => vec![],
-                };
-
-                for m in msgs {
-                    if let grammers_tl_types::enums::Message::Message(msg) = m {
-                        // Incoming message from the bot (not sent by us)
-                        if !msg.out {
-                            let text = msg.message;
-                            let mut raw_buttons = Vec::new();
-
-                            if let Some(markup) = msg.reply_markup {
-                                if let grammers_tl_types::enums::ReplyMarkup::ReplyInlineMarkup(inline) = markup {
-                                    for row in inline.rows {
-                                        let grammers_tl_types::enums::KeyboardInlineButtonRow::Row(r) = row;
-                                        for btn in r.buttons {
-                                            let grammers_tl_types::enums::KeyboardInlineButton::Button(b) = btn;
-                                            match b.r#type {
-                                                grammers_tl_types::enums::InlineButtonType::Callback(cb) => {
-                                                    let cb_str = String::from_utf8_lossy(&cb.data).to_string();
-                                                    raw_buttons.push(RawInlineButton {
-                                                        text: b.text,
-                                                        callback_data: Some(cb_str),
-                                                        url: None,
-                                                    });
-                                                }
-                                                grammers_tl_types::enums::InlineButtonType::Url(u) => {
-                                                    raw_buttons.push(RawInlineButton {
-                                                        text: b.text,
-                                                        callback_data: None,
-                                                        url: Some(u.url),
-                                                    });
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            bot_response_msg = Some(RawBotMessage {
-                                message_id: msg.id as i64,
-                                text,
-                                buttons: raw_buttons,
-                            });
-                            break;
+                let raw_incoming: Vec<IncomingBotMessage> = extract_messages_from_history(hist)
+                    .into_iter()
+                    .filter_map(|m| match m {
+                        grammers_tl_types::enums::Message::Message(msg) if !msg.out => {
+                            Some(raw_message_from_tl(msg))
                         }
-                    }
-                }
+                        _ => None,
+                    })
+                    .collect();
 
-                if bot_response_msg.is_some() {
-                    break;
+                let eval = evaluate_incoming_messages(
+                    &raw_incoming,
+                    min_msg_id,
+                    sent_msg_id,
+                    &bot_username,
+                    page,
+                );
+                let elapsed = poll_start.elapsed();
+
+                match poll_state.on_poll(eval, elapsed) {
+                    PollDecision::ReturnCandidates(outcome) => {
+                        log::info!(
+                            "[TelegramSearch] stage=candidates_received msg_id={} candidates_count={} has_channel_req={}",
+                            outcome.message_id,
+                            outcome.candidates.len(),
+                            outcome.channel_requirement.is_some()
+                        );
+                        final_outcome = Some(outcome);
+                        break;
+                    }
+                    PollDecision::ReturnFallback(outcome) => {
+                        log::info!(
+                            "[TelegramSearch] stage=gate_or_status_timeout msg_id={} candidates_count=0 has_channel_req={}",
+                            outcome.message_id,
+                            outcome.channel_requirement.is_some()
+                        );
+                        final_outcome = Some(outcome);
+                        break;
+                    }
+                    PollDecision::WaitMore => {}
                 }
             }
         }
 
-        let resp_msg = match bot_response_msg {
-            Some(m) => m,
+        if final_outcome.is_none() {
+            if let Some(fallback) = poll_state.take_fallback() {
+                log::info!(
+                    "[TelegramSearch] stage=overall_timeout_with_fallback msg_id={} candidates_count=0 has_channel_req={}",
+                    fallback.message_id,
+                    fallback.channel_requirement.is_some()
+                );
+                final_outcome = Some(fallback);
+            }
+        }
+
+        let outcome = match final_outcome {
+            Some(o) => o,
             None => {
+                log::warn!(
+                    "[TelegramSearch] stage=timeout min_msg_id={} timeout_secs=12",
+                    min_msg_id
+                );
                 return Err(TelegramSearchError::Timeout(bot_username, 12));
             }
         };
 
-        let (candidates, title_groups, pagination, channel_req) =
-            parse_bot_response(&resp_msg, &bot_username, page);
-
         Ok(SearchResponse {
             query: query.to_string(),
-            candidates,
-            title_groups,
-            pagination: Some(pagination),
-            channel_requirement: channel_req,
+            candidates: outcome.candidates,
+            title_groups: outcome.title_groups,
+            pagination: Some(outcome.pagination),
+            channel_requirement: outcome.channel_requirement,
             metadata_enrichment: HashMap::new(),
             is_cached: false,
             error: None,
         })
+    }
+}
+
+fn normalize_dedup_key(c: &crate::models::search::SearchCandidate) -> String {
+    let clean_name: String = c
+        .display_text
+        .to_lowercase()
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let size_part = c
+        .size_bytes
+        .map(|b| b.to_string())
+        .or_else(|| c.size.as_ref().map(|s| s.trim().to_lowercase()))
+        .unwrap_or_default();
+    let container_part = c
+        .container
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    format!("{}|{}|{}|{}", clean_name, c.quality.to_lowercase(), size_part, container_part)
+}
+
+pub(crate) fn deduplicate_and_shuffle_candidates(
+    candidates: Vec<crate::models::search::SearchCandidate>,
+    shuffle_seed: u64,
+) -> Vec<crate::models::search::SearchCandidate> {
+    let mut seen = std::collections::HashSet::new();
+    let mut deduped = Vec::with_capacity(candidates.len());
+    for c in candidates {
+        let key = normalize_dedup_key(&c);
+        if seen.insert(key) {
+            deduped.push(c);
+        }
+    }
+
+    // Deterministic-per-search Fisher-Yates shuffle (runs once per search)
+    let len = deduped.len();
+    if len > 1 {
+        let mut state = if shuffle_seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { shuffle_seed };
+        for i in (1..len).rev() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let j = (state as usize) % (i + 1);
+            deduped.swap(i, j);
+        }
+    }
+
+    deduped
+}
+
+pub(crate) fn combine_bot_search_results(
+    query: &str,
+    bot_results: Vec<(&str, Result<SearchResponse, TelegramSearchError>)>,
+    shuffle_seed: u64,
+) -> Result<SearchResponse, TelegramSearchError> {
+    let mut all_candidates = Vec::new();
+    let mut any_succeeded = false;
+    let mut first_error: Option<TelegramSearchError> = None;
+    let mut partial_failures: Vec<String> = Vec::new();
+    let mut fallback_channel_req: Option<ChannelRequirement> = None;
+    let mut pagination: Option<SearchPaginationInfo> = None;
+
+    for (bot_name, res) in bot_results {
+        match res {
+            Ok(resp) => {
+                any_succeeded = true;
+                if pagination.is_none() {
+                    pagination = resp.pagination;
+                }
+                if fallback_channel_req.is_none() && resp.channel_requirement.is_some() {
+                    fallback_channel_req = resp.channel_requirement;
+                }
+                all_candidates.extend(resp.candidates);
+            }
+            Err(err) => {
+                partial_failures.push(format!("@{}: {}", bot_name, err));
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+    }
+
+    if !any_succeeded {
+        return Err(first_error.unwrap_or_else(|| {
+            TelegramSearchError::General("All movie search bots failed.".to_string())
+        }));
+    }
+
+    let combined = deduplicate_and_shuffle_candidates(all_candidates, shuffle_seed);
+    let mut title_groups: HashMap<String, Vec<crate::models::search::SearchCandidate>> =
+        HashMap::new();
+    for c in &combined {
+        title_groups
+            .entry(c.title.clone())
+            .or_default()
+            .push(c.clone());
+    }
+
+    let channel_requirement = if combined.is_empty() {
+        fallback_channel_req
+    } else {
+        None
+    };
+
+    let partial_error = if !partial_failures.is_empty() {
+        Some(format!(
+            "Some sources were unavailable ({}); showing available results.",
+            partial_failures.join("; ")
+        ))
+    } else {
+        None
+    };
+
+    Ok(SearchResponse {
+        query: query.to_string(),
+        candidates: combined,
+        title_groups,
+        pagination: pagination.or_else(|| Some(SearchPaginationInfo::default())),
+        channel_requirement,
+        metadata_enrichment: HashMap::new(),
+        is_cached: false,
+        error: partial_error,
+    })
+}
+
+fn extract_messages_from_history(
+    hist: grammers_tl_types::enums::messages::Messages,
+) -> Vec<grammers_tl_types::enums::Message> {
+    match hist {
+        grammers_tl_types::enums::messages::Messages::Messages(m) => m.messages,
+        grammers_tl_types::enums::messages::Messages::Slice(s) => s.messages,
+        grammers_tl_types::enums::messages::Messages::ChannelMessages(c) => c.messages,
+        grammers_tl_types::enums::messages::Messages::NotModified(_) => vec![],
+    }
+}
+
+fn extract_sent_message_id(updates: &grammers_tl_types::enums::Updates) -> Option<i64> {
+    use grammers_tl_types::enums::{Message, Update, Updates};
+    match updates {
+        Updates::UpdateShortSentMessage(u) => Some(u.id as i64),
+        Updates::UpdateShort(u) => match &u.update {
+            Update::MessageId(m) => Some(m.id as i64),
+            Update::NewMessage(m) => match &m.message {
+                Message::Message(msg) => Some(msg.id as i64),
+                _ => None,
+            },
+            _ => None,
+        },
+        Updates::Updates(u) => u.updates.iter().find_map(|upd| match upd {
+            Update::MessageId(m) => Some(m.id as i64),
+            Update::NewMessage(m) => match &m.message {
+                Message::Message(msg) => Some(msg.id as i64),
+                _ => None,
+            },
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct IncomingBotMessage {
+    pub raw: RawBotMessage,
+    pub reply_to_msg_id: Option<i64>,
+}
+
+fn raw_message_from_tl(msg: grammers_tl_types::types::Message) -> IncomingBotMessage {
+    let reply_to_msg_id = msg.reply_to.and_then(|r| match r {
+        grammers_tl_types::enums::MessageReplyHeader::Header(h) => {
+            h.reply_to_msg_id.map(|id| id as i64)
+        }
+        _ => None,
+    });
+    let text = msg.message;
+    let mut raw_buttons = Vec::new();
+
+    if let Some(grammers_tl_types::enums::ReplyMarkup::ReplyInlineMarkup(inline)) = msg.reply_markup {
+        for row in inline.rows {
+            let grammers_tl_types::enums::KeyboardInlineButtonRow::Row(r) = row;
+            for btn in r.buttons {
+                let grammers_tl_types::enums::KeyboardInlineButton::Button(b) = btn;
+                match b.r#type {
+                    grammers_tl_types::enums::InlineButtonType::Callback(cb) => {
+                        let cb_str = String::from_utf8_lossy(&cb.data).to_string();
+                        raw_buttons.push(RawInlineButton {
+                            text: b.text,
+                            callback_data: Some(cb_str),
+                            url: None,
+                        });
+                    }
+                    grammers_tl_types::enums::InlineButtonType::Url(u) => {
+                        raw_buttons.push(RawInlineButton {
+                            text: b.text,
+                            callback_data: None,
+                            url: Some(u.url),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    IncomingBotMessage {
+        raw: RawBotMessage {
+            message_id: msg.id as i64,
+            text,
+            buttons: raw_buttons,
+        },
+        reply_to_msg_id,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedBotOutcome {
+    pub message_id: i64,
+    pub candidates: Vec<crate::models::search::SearchCandidate>,
+    pub title_groups: HashMap<String, Vec<crate::models::search::SearchCandidate>>,
+    pub pagination: SearchPaginationInfo,
+    pub channel_requirement: Option<ChannelRequirement>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct EvaluatedPoll {
+    pub best_with_candidates: Option<ParsedBotOutcome>,
+    pub latest_non_candidate: Option<ParsedBotOutcome>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum PollDecision {
+    ReturnCandidates(ParsedBotOutcome),
+    WaitMore,
+    ReturnFallback(ParsedBotOutcome),
+}
+
+pub(crate) struct SearchPollState {
+    first_non_candidate_at: Option<Duration>,
+    gate_grace_window: Duration,
+    last_fallback: Option<ParsedBotOutcome>,
+    logged_waiting_stage: bool,
+}
+
+impl SearchPollState {
+    pub(crate) fn new(gate_grace_window: Duration) -> Self {
+        Self {
+            first_non_candidate_at: None,
+            gate_grace_window,
+            last_fallback: None,
+            logged_waiting_stage: false,
+        }
+    }
+
+    pub(crate) fn on_poll(&mut self, eval: EvaluatedPoll, elapsed: Duration) -> PollDecision {
+        if let Some(best) = eval.best_with_candidates {
+            return PollDecision::ReturnCandidates(best);
+        }
+
+        if let Some(fallback) = eval.latest_non_candidate {
+            let first_seen = *self.first_non_candidate_at.get_or_insert(elapsed);
+            if !self.logged_waiting_stage {
+                log::info!(
+                    "[TelegramSearch] stage=gate_or_status_waiting msg_id={} has_channel_req={} grace_ms={}",
+                    fallback.message_id,
+                    fallback.channel_requirement.is_some(),
+                    self.gate_grace_window.as_millis()
+                );
+                self.logged_waiting_stage = true;
+            }
+            self.last_fallback = Some(fallback.clone());
+
+            if elapsed.saturating_sub(first_seen) >= self.gate_grace_window {
+                return PollDecision::ReturnFallback(fallback);
+            }
+        }
+
+        PollDecision::WaitMore
+    }
+
+    pub(crate) fn take_fallback(self) -> Option<ParsedBotOutcome> {
+        self.last_fallback
+    }
+}
+
+pub(crate) fn evaluate_incoming_messages(
+    incoming: &[IncomingBotMessage],
+    min_msg_id: i64,
+    sent_msg_id: Option<i64>,
+    bot_username: &str,
+    page: i64,
+) -> EvaluatedPoll {
+    let mut fresh: Vec<&IncomingBotMessage> = incoming
+        .iter()
+        .filter(|m| {
+            if m.raw.message_id <= min_msg_id {
+                return false;
+            }
+            if let (Some(expected), Some(actual)) = (sent_msg_id, m.reply_to_msg_id) {
+                if actual != expected {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    // Evaluate newest messages first
+    fresh.sort_by(|a, b| b.raw.message_id.cmp(&a.raw.message_id));
+
+    let mut best_with_candidates: Option<ParsedBotOutcome> = None;
+    let mut latest_non_candidate: Option<ParsedBotOutcome> = None;
+
+    for msg in fresh {
+        let (candidates, title_groups, pagination, channel_requirement) =
+            parse_bot_response(&msg.raw, bot_username, page);
+        let outcome = ParsedBotOutcome {
+            message_id: msg.raw.message_id,
+            candidates,
+            title_groups,
+            pagination,
+            channel_requirement,
+        };
+
+        if !outcome.candidates.is_empty() {
+            best_with_candidates = Some(outcome);
+            break;
+        } else if latest_non_candidate.is_none()
+            || (latest_non_candidate
+                .as_ref()
+                .is_some_and(|prev| prev.channel_requirement.is_none())
+                && outcome.channel_requirement.is_some())
+        {
+            latest_non_candidate = Some(outcome);
+        }
+    }
+
+    EvaluatedPoll {
+        best_with_candidates,
+        latest_non_candidate,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file_button(name: &str, cb: &str) -> RawInlineButton {
+        RawInlineButton {
+            text: name.to_string(),
+            callback_data: Some(cb.to_string()),
+            url: None,
+        }
+    }
+
+    fn url_button(name: &str, url: &str) -> RawInlineButton {
+        RawInlineButton {
+            text: name.to_string(),
+            callback_data: None,
+            url: Some(url.to_string()),
+        }
+    }
+
+    fn incoming_msg(
+        message_id: i64,
+        text: &str,
+        buttons: Vec<RawInlineButton>,
+        reply_to_msg_id: Option<i64>,
+    ) -> IncomingBotMessage {
+        IncomingBotMessage {
+            raw: RawBotMessage {
+                message_id,
+                text: text.to_string(),
+                buttons,
+            },
+            reply_to_msg_id,
+        }
+    }
+
+    #[test]
+    fn test_ignores_stale_messages_from_earlier_searches() {
+        let min_msg_id = 100;
+        let stale_msg = incoming_msg(
+            99,
+            "Old search results",
+            vec![file_button("Old Movie 2020 1080p (1.5 GB)", "old_1")],
+            None,
+        );
+
+        let eval = evaluate_incoming_messages(&[stale_msg], min_msg_id, Some(100), "Spoty_xbot", 1);
+        assert!(eval.best_with_candidates.is_none());
+        assert!(eval.latest_non_candidate.is_none());
+
+        let mut state = SearchPollState::new(Duration::from_secs(6));
+        assert!(matches!(
+            state.on_poll(eval, Duration::from_millis(800)),
+            PollDecision::WaitMore
+        ));
+    }
+
+    #[test]
+    fn test_ignores_reply_to_different_search_message() {
+        let min_msg_id = 150;
+        let sent_msg_id = Some(150);
+        // Arrives after min_msg_id=150, but explicitly replies to an earlier search (145)
+        let other_search_reply = incoming_msg(
+            151,
+            "Search Results: Other Movie",
+            vec![file_button("Other Movie (2022) 1080p (2.0 GB) mkv", "other_1")],
+            Some(145),
+        );
+
+        let eval = evaluate_incoming_messages(
+            &[other_search_reply],
+            min_msg_id,
+            sent_msg_id,
+            "Spoty_xbot",
+            1,
+        );
+        assert!(eval.best_with_candidates.is_none());
+        assert!(eval.latest_non_candidate.is_none());
+    }
+
+    #[test]
+    fn test_gate_message_followed_by_file_list_message() {
+        let min_msg_id = 200;
+        let mut state = SearchPollState::new(Duration::from_secs(6));
+
+        // Poll 1: Bot sends a gate/status message first
+        let gate_msg = incoming_msg(
+            201,
+            "Please join our updates channel @spoty_updates to continue",
+            vec![url_button("Join Channel", "https://t.me/spoty_updates")],
+            Some(200),
+        );
+        let eval1 = evaluate_incoming_messages(
+            &[gate_msg.clone()],
+            min_msg_id,
+            Some(200),
+            "Spoty_xbot",
+            1,
+        );
+        assert!(eval1.best_with_candidates.is_none());
+        assert!(eval1.latest_non_candidate.is_some());
+        assert!(matches!(
+            state.on_poll(eval1, Duration::from_millis(800)),
+            PollDecision::WaitMore
+        ));
+
+        // Poll 2: Bot sends the actual file list right after
+        let files_msg = incoming_msg(
+            202,
+            "Search Results: Interstellar\nPage: 1/1",
+            vec![
+                file_button("Interstellar (2014) 1080p BluRay (2.4 GB) mkv", "dl_1"),
+                file_button("Interstellar (2014) 720p Web-DL (1.1 GB) mp4", "dl_2"),
+            ],
+            Some(200),
+        );
+        let eval2 = evaluate_incoming_messages(
+            &[files_msg, gate_msg],
+            min_msg_id,
+            Some(200),
+            "Spoty_xbot",
+            1,
+        );
+        match state.on_poll(eval2, Duration::from_millis(1600)) {
+            PollDecision::ReturnCandidates(outcome) => {
+                assert_eq!(outcome.message_id, 202);
+                assert_eq!(outcome.candidates.len(), 2);
+            }
+            other => panic!("Expected ReturnCandidates, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_gate_message_returns_channel_requirement_after_grace_window() {
+        let min_msg_id = 300;
+        let mut state = SearchPollState::new(Duration::from_secs(6));
+
+        let gate_msg = incoming_msg(
+            301,
+            "Join @spoty_updates before searching",
+            vec![url_button("Join Channel", "https://t.me/spoty_updates")],
+            None,
+        );
+
+        let eval1 = evaluate_incoming_messages(
+            &[gate_msg.clone()],
+            min_msg_id,
+            Some(300),
+            "Spoty_xbot",
+            1,
+        );
+        assert!(matches!(
+            state.on_poll(eval1, Duration::from_millis(800)),
+            PollDecision::WaitMore
+        ));
+
+        let eval2 = evaluate_incoming_messages(&[gate_msg], min_msg_id, Some(300), "Spoty_xbot", 1);
+        match state.on_poll(eval2, Duration::from_millis(6900)) {
+            PollDecision::ReturnFallback(outcome) => {
+                assert_eq!(outcome.message_id, 301);
+                assert!(outcome.candidates.is_empty());
+                assert!(outcome.channel_requirement.is_some());
+            }
+            other => panic!("Expected ReturnFallback, got {:?}", other),
+        }
+    }
+
+    fn make_cand(
+        id: &str,
+        bot: &str,
+        msg_id: i64,
+        display_text: &str,
+        quality: &str,
+        size_bytes: i64,
+        cb: Option<&str>,
+        start: Option<&str>,
+    ) -> crate::models::search::SearchCandidate {
+        crate::models::search::SearchCandidate {
+            candidate_id: id.to_string(),
+            source_bot: bot.to_string(),
+            source_message_id: msg_id,
+            start_payload: start.map(|s| s.to_string()),
+            callback_data: cb.map(|s| s.to_string()),
+            display_text: display_text.to_string(),
+            title: "Inception".to_string(),
+            size: Some(format!("{:.2} GB", size_bytes as f64 / (1024.0 * 1024.0 * 1024.0))),
+            size_bytes: Some(size_bytes),
+            quality: quality.to_string(),
+            language: Some("English".to_string()),
+            extension: Some("mkv".to_string()),
+            container: Some("mkv".to_string()),
+            browser_playable: false,
+            playback_mode: "external".to_string(),
+            compatibility_reason: None,
+            page_number: 1,
+            media_type: None,
+            original_filename: None,
+            season: None,
+            episode: None,
+            episode_title: None,
+        }
+    }
+
+    #[test]
+    fn test_combines_both_bots_deduplicates_and_preserves_source_bot_data() {
+        let spoty_resp = SearchResponse {
+            query: "Inception".to_string(),
+            candidates: vec![
+                make_cand(
+                    "spoty-1",
+                    "Spoty_xbot",
+                    10,
+                    "Inception (2010) 1080p BluRay.mkv",
+                    "1080P",
+                    2_400_000_000,
+                    Some("cb_spoty_1"),
+                    None,
+                ),
+                make_cand(
+                    "spoty-2",
+                    "Spoty_xbot",
+                    10,
+                    "Inception (2010) 720p WebRip.mkv",
+                    "720P",
+                    1_100_000_000,
+                    None,
+                    Some("start_spoty_2"),
+                ),
+            ],
+            ..Default::default()
+        };
+
+        let magic_resp = SearchResponse {
+            query: "Inception".to_string(),
+            candidates: vec![
+                // Duplicate of spoty-1 -> should be deduplicated
+                make_cand(
+                    "magic-dup",
+                    "MagicMovies1Bot",
+                    25,
+                    "Inception (2010) 1080p BluRay.mkv",
+                    "1080P",
+                    2_400_000_000,
+                    Some("cb_magic_dup"),
+                    None,
+                ),
+                // Unique MagicMovies1Bot release -> must keep MagicMovies1Bot source & payload
+                make_cand(
+                    "magic-uniq",
+                    "MagicMovies1Bot",
+                    25,
+                    "Inception (2010) 2160p 4K Remux.mkv",
+                    "2160P",
+                    18_000_000_000,
+                    Some("cb_magic_4k"),
+                    None,
+                ),
+            ],
+            ..Default::default()
+        };
+
+        let combined = combine_bot_search_results(
+            "Inception",
+            vec![("Spoty_xbot", Ok(spoty_resp)), ("MagicMovies1Bot", Ok(magic_resp))],
+            42,
+        )
+        .expect("Combined search should succeed");
+
+        assert_eq!(combined.error, None);
+        assert_eq!(combined.candidates.len(), 3);
+
+        let magic_item = combined
+            .candidates
+            .iter()
+            .find(|c| c.candidate_id == "magic-uniq")
+            .expect("MagicMovies1Bot candidate should be present");
+        assert_eq!(magic_item.source_bot, "MagicMovies1Bot");
+        assert_eq!(magic_item.source_message_id, 25);
+        assert_eq!(magic_item.callback_data.as_deref(), Some("cb_magic_4k"));
+    }
+
+    #[test]
+    fn test_partial_failure_returns_other_bots_files_with_warning() {
+        let magic_resp = SearchResponse {
+            query: "Inception".to_string(),
+            candidates: vec![make_cand(
+                "magic-1",
+                "MagicMovies1Bot",
+                33,
+                "Inception (2010) 1080p BluRay.mkv",
+                "1080P",
+                2_400_000_000,
+                None,
+                Some("magic_start_1"),
+            )],
+            ..Default::default()
+        };
+
+        let res = combine_bot_search_results(
+            "Inception",
+            vec![
+                ("Spoty_xbot", Err(TelegramSearchError::Timeout("Spoty_xbot".to_string(), 12))),
+                ("MagicMovies1Bot", Ok(magic_resp)),
+            ],
+            7,
+        )
+        .expect("Partial failure must still return usable files");
+
+        assert_eq!(res.candidates.len(), 1);
+        assert_eq!(res.candidates[0].source_bot, "MagicMovies1Bot");
+        assert!(res.error.as_deref().unwrap_or("").contains("Spoty_xbot"));
     }
 }

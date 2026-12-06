@@ -1,0 +1,5 @@
+SUPABASE_URL=https://your-project-ref.supabase.co
+SUPABASE_SERVICE_ROLE_KEY=your-supabase-service-role-key
+AUDIT_IP_SALT=replace-with-random-32-char-secret
+ADMIN_ORIGIN=http://localhost:5174
+DESKTOP_ORIGINS=tauri://localhost,https://tauri.localhost,http://localhost:5173,http://127.0.0.1:5173

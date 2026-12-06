@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react'
 import { X, RefreshCw } from 'lucide-react'
-import { getTrendingMovies, getPopularMovies } from '../services/api'
+import { getCatalog } from '../services/api'
 import { getOptimizedImageUrl, isOttReleased } from '../utils/helpers'
 import { useWatchHistory } from '../context/WatchHistoryContext'
 
@@ -32,25 +32,25 @@ export default function HeroBanner({ onQuickPlay }) {
     try {
       let rawMovies = []
 
-      // 1. Primary: Query trending movies from desktop/metadata service
+      // 1. Primary: Query Cinemeta Popular Movies (with TMDb fallback)
       try {
-        const trendingData = await getTrendingMovies('week', 1)
-        if (trendingData?.results && Array.isArray(trendingData.results)) {
-          rawMovies = trendingData.results
+        const popularData = await getCatalog('movie', 'top', 1)
+        if (popularData?.results && Array.isArray(popularData.results)) {
+          rawMovies = popularData.results
         }
-      } catch (trendErr) {
-        console.warn('[HeroBanner] Trending movies query failed, falling back to popular:', trendErr)
+      } catch (popErr) {
+        console.warn('[HeroBanner] Popular catalog query failed, falling back to featured:', popErr)
       }
 
-      // 2. Secondary fallback: Query popular movies if trending list was empty
+      // 2. Secondary fallback: Query Featured Movies if Popular list was empty
       if (rawMovies.length === 0) {
         try {
-          const popData = await getPopularMovies(1)
-          if (popData?.results && Array.isArray(popData.results)) {
-            rawMovies = popData.results
+          const featData = await getCatalog('movie', 'imdbRating', 1)
+          if (featData?.results && Array.isArray(featData.results)) {
+            rawMovies = featData.results
           }
-        } catch (popErr) {
-          console.warn('[HeroBanner] Popular movies query failed:', popErr)
+        } catch (featErr) {
+          console.warn('[HeroBanner] Featured catalog query failed:', featErr)
         }
       }
 
@@ -210,7 +210,7 @@ export default function HeroBanner({ onQuickPlay }) {
   }
 
   return (
-    <section className="hero-slider-shell" data-hero-slider aria-label="Trending titles">
+    <section className="hero-slider-shell" data-hero-slider aria-label="Featured titles">
       {/* Sliding Track */}
       <div
         className="hero-slider-track"
@@ -224,7 +224,7 @@ export default function HeroBanner({ onQuickPlay }) {
           >
             <div className="hero-vignette" />
             <div className="hero-inner">
-              <p className="eyebrow">Trending this week</p>
+              <p className="eyebrow">Featured</p>
               <h1>{movie.title}</h1>
               <div className="meta-line">
                 <span className="rating">★ {movie.rating}</span>
@@ -303,7 +303,7 @@ export default function HeroBanner({ onQuickPlay }) {
               <div className="hero-info-vignette" />
               <div className="hero-info-header-content">
                 <div className="hero-info-meta-tags">
-                  <span className="hero-info-rating">★ {selectedMovieForInfo.rating} TMDB</span>
+                  <span className="hero-info-rating">★ {selectedMovieForInfo.rating}</span>
                   <span className="hero-info-tag">{selectedMovieForInfo.year}</span>
                   <span className="hero-info-tag">{selectedMovieForInfo.mediaType}</span>
                   <span className="hero-info-tag badge-quality">4K UHD / 1080P</span>
@@ -364,7 +364,7 @@ export default function HeroBanner({ onQuickPlay }) {
                     <span className="meta-value">{selectedMovieForInfo.year}</span>
                   </div>
                   <div className="hero-info-meta-row">
-                    <span className="meta-label">TMDB Rating</span>
+                    <span className="meta-label">Rating</span>
                     <span className="meta-value score">★ {selectedMovieForInfo.rating} / 10</span>
                   </div>
                   <div className="hero-info-meta-row">

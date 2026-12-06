@@ -2,8 +2,27 @@ use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_uint, c_void};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
+
+const LIBVLC_MEDIA_PLAYER_BUFFERING: c_int = 0x103;
+
+#[repr(C)]
+struct LibvlcBufferingEvent {
+    event_type: c_int,
+    p_obj: *mut c_void,
+    new_cache: f32,
+}
+
+unsafe extern "C" fn on_vlc_buffering(event: *const LibvlcBufferingEvent, user_data: *mut c_void) {
+    if event.is_null() || user_data.is_null() {
+        return;
+    }
+    let cache = unsafe { (*event).new_cache };
+    let flag = unsafe { &*(user_data as *const AtomicBool) };
+    flag.store(cache < 100.0, Ordering::Release);
+}
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
@@ -47,6 +66,8 @@ pub enum VlcCommand {
         width: i32,
         height: i32,
         visible: bool,
+        clip_top: i32,
+        clip_bottom: i32,
     },
     Load {
         url: String,
@@ -77,6 +98,11 @@ pub enum VlcCommand {
     },
     SetSubtitleDelay {
         delay_ms: i64,
+    },
+    SetDisplayMode {
+        mode: String,
+        viewport_width: i32,
+        viewport_height: i32,
     },
     Shutdown,
 }
@@ -159,7 +185,22 @@ struct VlcLibrary {
     libvlc_video_set_spu_delay: unsafe extern "C" fn(*mut c_void, i64) -> c_int,
     libvlc_media_player_add_slave:
         unsafe extern "C" fn(*mut c_void, c_uint, *const c_char, bool) -> c_int,
+    libvlc_video_set_aspect_ratio: unsafe extern "C" fn(*mut c_void, *const c_char),
+    libvlc_video_set_crop_geometry: unsafe extern "C" fn(*mut c_void, *const c_char),
     libvlc_track_description_list_release: unsafe extern "C" fn(*mut LibvlcTrackDescription),
+    libvlc_media_player_event_manager: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    libvlc_event_attach: unsafe extern "C" fn(
+        *mut c_void,
+        c_int,
+        unsafe extern "C" fn(*const LibvlcBufferingEvent, *mut c_void),
+        *mut c_void,
+    ) -> c_int,
+    libvlc_event_detach: unsafe extern "C" fn(
+        *mut c_void,
+        c_int,
+        unsafe extern "C" fn(*const LibvlcBufferingEvent, *mut c_void),
+        *mut c_void,
+    ),
 }
 
 impl VlcLibrary {
@@ -233,7 +274,28 @@ impl VlcLibrary {
             libvlc_video_set_spu: load_sym!(libvlc_video_set_spu, unsafe extern "C" fn(*mut c_void, c_int) -> c_int),
             libvlc_video_set_spu_delay: load_sym!(libvlc_video_set_spu_delay, unsafe extern "C" fn(*mut c_void, i64) -> c_int),
             libvlc_media_player_add_slave: load_sym!(libvlc_media_player_add_slave, unsafe extern "C" fn(*mut c_void, c_uint, *const c_char, bool) -> c_int),
+            libvlc_video_set_aspect_ratio: load_sym!(libvlc_video_set_aspect_ratio, unsafe extern "C" fn(*mut c_void, *const c_char)),
+            libvlc_video_set_crop_geometry: load_sym!(libvlc_video_set_crop_geometry, unsafe extern "C" fn(*mut c_void, *const c_char)),
             libvlc_track_description_list_release: load_sym!(libvlc_track_description_list_release, unsafe extern "C" fn(*mut LibvlcTrackDescription)),
+            libvlc_media_player_event_manager: load_sym!(libvlc_media_player_event_manager, unsafe extern "C" fn(*mut c_void) -> *mut c_void),
+            libvlc_event_attach: load_sym!(
+                libvlc_event_attach,
+                unsafe extern "C" fn(
+                    *mut c_void,
+                    c_int,
+                    unsafe extern "C" fn(*const LibvlcBufferingEvent, *mut c_void),
+                    *mut c_void,
+                ) -> c_int
+            ),
+            libvlc_event_detach: load_sym!(
+                libvlc_event_detach,
+                unsafe extern "C" fn(
+                    *mut c_void,
+                    c_int,
+                    unsafe extern "C" fn(*const LibvlcBufferingEvent, *mut c_void),
+                    *mut c_void,
+                )
+            ),
             _core_lib: core_lib,
             _vlc_lib: vlc_lib,
         })
@@ -294,14 +356,16 @@ pub mod win_host {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
     use tauri::{AppHandle, Emitter};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::{GetStockObject, BLACK_BRUSH};
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateRectRgn, DeleteObject, GetStockObject, SetWindowRgn, BLACK_BRUSH,
+    };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, PostMessageW, RegisterClassExW, SetWindowPos,
-        CS_DBLCLKS, HWND_TOP, SWP_ASYNCWINDOWPOS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOZORDER,
-        SWP_SHOWWINDOW, WM_CLOSE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WNDCLASSEXW,
-        WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+        CreateWindowExW, DefWindowProcW, EnumChildWindows, GetClassNameW, GetParent, PostMessageW,
+        RegisterClassExW, SetWindowPos, CS_DBLCLKS, HWND_BOTTOM, HWND_TOP, SWP_HIDEWINDOW,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WM_CLOSE,
+        WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
     };
 
     static HOST_APP_HANDLE: Mutex<Option<AppHandle>> = Mutex::new(None);
@@ -360,6 +424,68 @@ pub mod win_host {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
+    unsafe extern "system" fn find_child_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = unsafe { &mut *(lparam as *mut (HWND, HWND)) };
+        let mut buf = [0u16; 64];
+        let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len > 0 {
+            let cls = String::from_utf16_lossy(&buf[..len as usize]);
+            if cls == "WRY_WEBVIEW" {
+                state.0 = hwnd;
+            } else if cls == "CineforgeVlcHost" {
+                state.1 = hwnd;
+            }
+        }
+        1
+    }
+
+    /// Places `CineforgeVlcHost` at `HWND_BOTTOM` and `WRY_WEBVIEW` at `HWND_TOP`
+    /// so transparent WebView2 UI composites over the LibVLC child window.
+    pub unsafe fn ensure_behind_webview(parent_hwnd: HWND, vlc_hwnd: HWND) {
+        if parent_hwnd.is_null() {
+            return;
+        }
+        let mut found: (HWND, HWND) = (std::ptr::null_mut(), vlc_hwnd);
+        unsafe {
+            EnumChildWindows(
+                parent_hwnd,
+                Some(find_child_windows_proc),
+                &mut found as *mut _ as LPARAM,
+            );
+            let (wry_hwnd, target_vlc) = found;
+            if !target_vlc.is_null() {
+                SetWindowPos(
+                    target_vlc,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            if !wry_hwnd.is_null() {
+                SetWindowPos(
+                    wry_hwnd,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    pub unsafe fn ensure_child_behind_webview(vlc_hwnd: HWND) {
+        if vlc_hwnd.is_null() {
+            return;
+        }
+        let parent = unsafe { GetParent(vlc_hwnd) };
+        unsafe { ensure_behind_webview(parent, vlc_hwnd) };
+    }
+
     pub unsafe fn create_child_host(parent_hwnd: isize) -> Result<isize, String> {
         let class_name: Vec<u16> = "CineforgeVlcHost\0".encode_utf16().collect();
         let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
@@ -380,12 +506,13 @@ pub mod win_host {
         };
         unsafe { RegisterClassExW(&wc) };
 
+        // Omit WS_CLIPSIBLINGS so WRY_WEBVIEW above does not clip out LibVLC video.
         let hwnd = unsafe {
             CreateWindowExW(
                 0,
                 class_name.as_ptr(),
                 class_name.as_ptr(),
-                WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                WS_CHILD | WS_CLIPCHILDREN,
                 0,
                 0,
                 1,
@@ -400,22 +527,47 @@ pub mod win_host {
         if hwnd.is_null() {
             return Err("Failed to create Win32 child host window for LibVLC.".to_string());
         }
+        unsafe { ensure_behind_webview(parent_hwnd as HWND, hwnd) };
         Ok(hwnd as isize)
     }
 
-    pub unsafe fn update_bounds(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, visible: bool) {
+    pub unsafe fn update_bounds(
+        hwnd: HWND,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        visible: bool,
+        clip_top: i32,
+        clip_bottom: i32,
+    ) {
         if hwnd.is_null() {
             return;
         }
+        let safe_w = w.max(1);
+        let safe_h = h.max(1);
+        let top = clip_top.clamp(0, safe_h);
+        let bottom = clip_bottom.clamp(top, safe_h);
+        let should_show = visible && bottom > top;
         let flags = SWP_NOACTIVATE
-            | SWP_ASYNCWINDOWPOS
-            | if visible {
+            | SWP_NOZORDER
+            | if should_show {
                 SWP_SHOWWINDOW
             } else {
-                SWP_NOZORDER | SWP_HIDEWINDOW
+                SWP_HIDEWINDOW
             };
         unsafe {
-            SetWindowPos(hwnd, HWND_TOP, x, y, w.max(1), h.max(1), flags);
+            if should_show {
+                if top > 0 || bottom < safe_h {
+                    let rgn = CreateRectRgn(0, top, safe_w, bottom);
+                    if !rgn.is_null() && SetWindowRgn(hwnd, rgn, 1) == 0 {
+                        DeleteObject(rgn);
+                    }
+                } else {
+                    SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
+                }
+            }
+            SetWindowPos(hwnd, std::ptr::null_mut(), x, y, safe_w, safe_h, flags);
         }
     }
 
@@ -575,6 +727,22 @@ impl VlcPlayerService {
             (lib.libvlc_video_set_key_input)(player, 0);
         }
 
+        let buffering_flag = Arc::new(AtomicBool::new(false));
+        let buffering_user_data = Arc::into_raw(Arc::clone(&buffering_flag)) as *mut c_void;
+        let event_manager = unsafe { (lib.libvlc_media_player_event_manager)(player) };
+        let buffering_attached = if !event_manager.is_null() {
+            unsafe {
+                (lib.libvlc_event_attach)(
+                    event_manager,
+                    LIBVLC_MEDIA_PLAYER_BUFFERING,
+                    on_vlc_buffering,
+                    buffering_user_data,
+                ) == 0
+            }
+        } else {
+            false
+        };
+
         let _ = init_tx.send(Ok(()));
 
         let mut app_handle: Option<AppHandle> = None;
@@ -586,7 +754,7 @@ impl VlcPlayerService {
         let mut last_emit = Instant::now();
         let mut last_progress_log = Instant::now();
         let mut last_state_str = String::new();
-        let mut last_bounds: Option<(i32, i32, i32, i32, bool)> = None;
+        let mut last_bounds: Option<(i32, i32, i32, i32, bool, i32, i32)> = None;
         let mut active_media: Option<(String, Option<i64>)> = None;
         let mut load_started_at: Option<Instant> = None;
         let mut first_playing_logged = false;
@@ -595,7 +763,7 @@ impl VlcPlayerService {
         loop {
             // Drain all pending commands, coalescing repeated SetBounds and Seek requests
             let mut should_exit = false;
-            let mut coalesced_bounds: Option<(i32, i32, i32, i32, bool)> = None;
+            let mut coalesced_bounds: Option<(i32, i32, i32, i32, bool, i32, i32)> = None;
             let mut coalesced_seek: Option<i64> = None;
             loop {
                 match rx.try_recv() {
@@ -615,6 +783,7 @@ impl VlcPlayerService {
                                             player,
                                             child_hwnd as *mut c_void,
                                         );
+                                        win_host::ensure_child_behind_webview(child_hwnd);
                                     }
                                 }
                             }
@@ -627,8 +796,11 @@ impl VlcPlayerService {
                             width,
                             height,
                             visible,
+                            clip_top,
+                            clip_bottom,
                         } => {
-                            coalesced_bounds = Some((x, y, width, height, visible));
+                            coalesced_bounds =
+                                Some((x, y, width, height, visible, clip_top, clip_bottom));
                         }
                         VlcCommand::Load { url, start_time_ms } => {
                             let cur_state = unsafe { (lib.libvlc_media_player_get_state)(player) };
@@ -643,6 +815,7 @@ impl VlcPlayerService {
                             }
 
                             active_media = Some((url.clone(), start_time_ms));
+                            buffering_flag.store(false, Ordering::Release);
                             pending_seek_ms = start_time_ms.filter(|&t| t > 0);
                             tracks_emitted = false;
                             load_started_at = Some(Instant::now());
@@ -688,6 +861,8 @@ impl VlcPlayerService {
                                     (lib.libvlc_media_player_set_media)(player, media);
                                     (lib.libvlc_media_release)(media);
                                     (lib.libvlc_media_player_play)(player);
+                                    #[cfg(target_os = "windows")]
+                                    win_host::ensure_child_behind_webview(child_hwnd);
                                 }
                             }
                         }
@@ -714,11 +889,12 @@ impl VlcPlayerService {
                         }
                         VlcCommand::Stop => {
                             active_media = None;
+                            buffering_flag.store(false, Ordering::Release);
                             pending_seek_ms = None;
                             coalesced_seek = None;
                             unsafe { (lib.libvlc_media_player_stop)(player) };
                             tracks_emitted = false;
-                            coalesced_bounds = Some((0, 0, 1, 1, false));
+                            coalesced_bounds = Some((0, 0, 1, 1, false, 0, 1));
                         }
                         VlcCommand::Seek { time_ms } => {
                             coalesced_seek = Some(time_ms.max(0));
@@ -780,6 +956,37 @@ impl VlcPlayerService {
                         VlcCommand::SetSubtitleDelay { delay_ms } => unsafe {
                             (lib.libvlc_video_set_spu_delay)(player, delay_ms * 1000);
                         },
+                        VlcCommand::SetDisplayMode {
+                            mode,
+                            viewport_width,
+                            viewport_height,
+                        } => {
+                            let ratio_c = if viewport_width > 0 && viewport_height > 0 {
+                                CString::new(format!("{viewport_width}:{viewport_height}")).ok()
+                            } else {
+                                None
+                            };
+                            unsafe {
+                                match mode.as_str() {
+                                    "fill" => {
+                                        (lib.libvlc_video_set_aspect_ratio)(player, std::ptr::null());
+                                        if let Some(ref r) = ratio_c {
+                                            (lib.libvlc_video_set_crop_geometry)(player, r.as_ptr());
+                                        }
+                                    }
+                                    "stretch" => {
+                                        (lib.libvlc_video_set_crop_geometry)(player, std::ptr::null());
+                                        if let Some(ref r) = ratio_c {
+                                            (lib.libvlc_video_set_aspect_ratio)(player, r.as_ptr());
+                                        }
+                                    }
+                                    _ => {
+                                        (lib.libvlc_video_set_aspect_ratio)(player, std::ptr::null());
+                                        (lib.libvlc_video_set_crop_geometry)(player, std::ptr::null());
+                                    }
+                                }
+                            }
+                        }
                         VlcCommand::Shutdown => {
                             should_exit = true;
                             break;
@@ -801,12 +1008,14 @@ impl VlcPlayerService {
                 if last_bounds != Some(bounds) {
                     last_bounds = Some(bounds);
                     log::info!(
-                        "[timing] VLC surface bounds changed: x={} y={} w={} h={} visible={}",
+                        "[timing] VLC surface bounds changed: x={} y={} w={} h={} visible={} clip=({}..{})",
                         bounds.0,
                         bounds.1,
                         bounds.2,
                         bounds.3,
-                        bounds.4
+                        bounds.4,
+                        bounds.5,
+                        bounds.6
                     );
                     #[cfg(target_os = "windows")]
                     unsafe {
@@ -817,6 +1026,8 @@ impl VlcPlayerService {
                             bounds.2,
                             bounds.3,
                             bounds.4,
+                            bounds.5,
+                            bounds.6,
                         );
                     }
                 }
@@ -832,7 +1043,16 @@ impl VlcPlayerService {
             if last_emit.elapsed() >= Duration::from_millis(160) {
                 last_emit = Instant::now();
                 let state_code = unsafe { (lib.libvlc_media_player_get_state)(player) };
-                let state_str = state_code_to_str(state_code).to_string();
+                if state_code == 6 || state_code == 7 {
+                    buffering_flag.store(false, Ordering::Release);
+                }
+                let is_mid_buffering =
+                    state_code == 3 && buffering_flag.load(Ordering::Acquire);
+                let state_str = if is_mid_buffering {
+                    "buffering".to_string()
+                } else {
+                    state_code_to_str(state_code).to_string()
+                };
 
                 if state_code == 3 {
                     if let Some(seek_target) = pending_seek_ms.take() {
@@ -918,7 +1138,11 @@ impl VlcPlayerService {
                     );
                 }
 
-                if state_str != last_state_str || state_code == 3 || state_code == 2 || state_code == 7
+                if state_str != last_state_str
+                    || state_code == 3
+                    || state_code == 2
+                    || state_code == 7
+                    || is_mid_buffering
                 {
                     last_state_str = state_str.clone();
                     if let Some(ref app) = app_handle {
@@ -941,10 +1165,20 @@ impl VlcPlayerService {
             std::thread::sleep(Duration::from_millis(20));
         }
 
+        buffering_flag.store(false, Ordering::Release);
         unsafe {
+            if buffering_attached && !event_manager.is_null() {
+                (lib.libvlc_event_detach)(
+                    event_manager,
+                    LIBVLC_MEDIA_PLAYER_BUFFERING,
+                    on_vlc_buffering,
+                    buffering_user_data,
+                );
+            }
             (lib.libvlc_media_player_stop)(player);
             (lib.libvlc_media_player_release)(player);
             (lib.libvlc_release)(instance);
+            drop(Arc::from_raw(buffering_user_data as *const AtomicBool));
         }
         #[cfg(target_os = "windows")]
         unsafe {

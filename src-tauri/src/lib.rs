@@ -7,14 +7,30 @@ pub mod services;
 
 #[cfg(not(test))]
 use commands::VlcState;
+use services::streamer_sidecar::StreamerSidecarService;
 #[cfg(not(test))]
 use services::vlc_player::{VlcCommand, VlcPlayerService};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 #[cfg(not(test))]
 use tauri::Manager;
 use tokio::sync::oneshot;
 
 pub struct ShutdownState(pub Mutex<Option<oneshot::Sender<()>>>);
+#[cfg(not(test))]
+pub struct SidecarState(pub Arc<StreamerSidecarService>);
+
+#[cfg(not(test))]
+struct SidecarDropGuard(Arc<StreamerSidecarService>);
+
+#[cfg(not(test))]
+impl Drop for SidecarDropGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            log::warn!("Cineforge unwinding from panic; running synchronous streamer sidecar cleanup.");
+            self.0.force_cleanup_sync();
+        }
+    }
+}
 
 #[cfg(not(test))]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -28,14 +44,30 @@ pub fn run() {
 
     let backend_info = running_server.info.clone();
     let shutdown_tx = running_server.shutdown_tx;
+    let sidecar_service = running_server.sidecar;
+    let _sidecar_drop_guard = SidecarDropGuard(Arc::clone(&sidecar_service));
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_deep_link::init())
         .plugin(
             tauri_plugin_log::Builder::default()
                 .level(log::LevelFilter::Info)
                 .build(),
         )
         .setup(|app| {
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                if let Err(err) = app.deep_link().register("cineforge") {
+                    log::warn!("Failed to register cineforge:// deep link scheme: {err}");
+                }
+            }
             let resource_dir = app.path().resource_dir().ok();
             let vlc_result = VlcPlayerService::initialize_async(resource_dir.as_deref());
 
@@ -69,6 +101,7 @@ pub fn run() {
         })
         .manage(backend_info)
         .manage(ShutdownState(Mutex::new(shutdown_tx)))
+        .manage(SidecarState(sidecar_service))
         .invoke_handler(tauri::generate_handler![
             commands::get_backend_info,
             commands::vlc_set_bounds,
@@ -84,6 +117,7 @@ pub fn run() {
             commands::vlc_set_subtitle_track,
             commands::vlc_load_subtitle_content,
             commands::vlc_set_subtitle_delay,
+            commands::vlc_set_display_mode,
             commands::vlc_set_fullscreen,
             commands::vlc_get_fullscreen,
         ])
@@ -92,7 +126,10 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if let tauri::RunEvent::Exit = event {
-            log::info!("Application exiting, shutting down LibVLC and local Axum server...");
+            log::info!("Application exiting, shutting down LibVLC, streamer sidecar, and local Axum server...");
+            if let Some(sidecar_state) = app_handle.try_state::<SidecarState>() {
+                sidecar_state.0.mark_app_shutting_down();
+            }
             if let Some(vlc_state) = app_handle.try_state::<VlcState>() {
                 if let Ok(ref vlc) = vlc_state.0 {
                     let _ = vlc.send(VlcCommand::Shutdown);
@@ -104,6 +141,16 @@ pub fn run() {
                         let _ = tx.send(());
                     }
                 }
+            }
+            if let Some(sidecar_state) = app_handle.try_state::<SidecarState>() {
+                let sidecar = Arc::clone(&sidecar_state.0);
+                tauri::async_runtime::block_on(async move {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        sidecar.stop(),
+                    )
+                    .await;
+                });
             }
         }
     });

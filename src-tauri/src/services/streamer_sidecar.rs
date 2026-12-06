@@ -2,9 +2,9 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{oneshot, Mutex, RwLock};
 
@@ -165,12 +165,14 @@ async fn cleanup_verified_leftover_process(expected_exe: &Path) {
 
     #[cfg(target_os = "windows")]
     {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let script = format!(
             "$p = Get-CimInstance Win32_Process -Filter 'ProcessId={}' -ErrorAction SilentlyContinue; \
              if ($p) {{ @{{ exe = $p.ExecutablePath; cmd = $p.CommandLine }} | ConvertTo-Json -Compress }}",
             record.pid
         );
         if let Ok(output) = tokio::process::Command::new("powershell")
+            .creation_flags(CREATE_NO_WINDOW)
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .output()
             .await
@@ -186,8 +188,14 @@ async fn cleanup_verified_leftover_process(expected_exe: &Path) {
                             record.pid,
                             record.port
                         );
-                        let kill_script = format!("Stop-Process -Id {} -Force -ErrorAction SilentlyContinue", record.pid);
+                        let kill_script = format!(
+                            "Stop-Process -Id {} -ErrorAction SilentlyContinue; \
+                             Wait-Process -Id {} -Timeout 1 -ErrorAction SilentlyContinue; \
+                             Stop-Process -Id {} -Force -ErrorAction SilentlyContinue",
+                            record.pid, record.pid, record.pid
+                        );
                         let _ = tokio::process::Command::new("powershell")
+                            .creation_flags(CREATE_NO_WINDOW)
                             .args(["-NoProfile", "-NonInteractive", "-Command", &kill_script])
                             .output()
                             .await;
@@ -208,53 +216,193 @@ async fn cleanup_verified_leftover_process(expected_exe: &Path) {
     remove_pid_record();
 }
 
-pub struct StreamerSidecarService {
+async fn graceful_stop_child(child: &mut tokio::process::Child, pid: u32) {
+    if let Ok(Some(_)) = child.try_wait() {
+        return;
+    }
+
+    #[cfg(target_os = "windows")]
+    if pid > 0 {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = tokio::process::Command::new("taskkill")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["/PID", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .await;
+
+        if tokio::time::timeout(Duration::from_millis(1500), child.wait())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        log::warn!(
+            "Go streamer sidecar PID {} did not exit gracefully within timeout; force-killing.",
+            pid
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    let _ = pid;
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+fn force_cleanup_verified_pid_sync(expected_exe: &Path) {
+    let pid_path = get_pid_file_path();
+    let Ok(bytes) = std::fs::read(&pid_path) else {
+        return;
+    };
+    let Ok(record) = serde_json::from_slice::<StreamerPidRecord>(&bytes) else {
+        remove_pid_record();
+        return;
+    };
+
+    if record.pid == 0 {
+        remove_pid_record();
+        return;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let script = format!(
+            "$p = Get-CimInstance Win32_Process -Filter 'ProcessId={}' -ErrorAction SilentlyContinue; \
+             if ($p) {{ @{{ exe = $p.ExecutablePath; cmd = $p.CommandLine }} | ConvertTo-Json -Compress }}",
+            record.pid
+        );
+        if let Ok(output) = std::process::Command::new("powershell")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+        {
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !stdout.is_empty() {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&stdout) {
+                    let actual_exe = val.get("exe").and_then(|v| v.as_str()).unwrap_or("");
+                    let actual_cmd = val.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+                    if matches_cineforge_process(&record, expected_exe, actual_exe, actual_cmd) {
+                        let kill_script = format!(
+                            "Stop-Process -Id {} -Force -ErrorAction SilentlyContinue",
+                            record.pid
+                        );
+                        let _ = std::process::Command::new("powershell")
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .args(["-NoProfile", "-NonInteractive", "-Command", &kill_script])
+                            .output();
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    let _ = expected_exe;
+
+    remove_pid_record();
+}
+
+struct SidecarInner {
     status: Arc<RwLock<StreamerStatus>>,
     lifecycle_lock: Arc<Mutex<()>>,
     shutdown_handle: Arc<Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>,
     port: Arc<RwLock<Option<u16>>>,
     active_token_fp: Arc<RwLock<Option<u64>>>,
+    active_token: Arc<RwLock<Option<String>>>,
+    last_started_at: Arc<RwLock<Option<Instant>>>,
+    recent_crashes: Arc<Mutex<VecDeque<Instant>>>,
+    is_app_shutting_down: Arc<AtomicBool>,
     start_count: Arc<AtomicUsize>,
     is_mock: bool,
     client: reqwest::Client,
+}
+
+pub struct StreamerSidecarService {
+    inner: Arc<SidecarInner>,
 }
 
 impl StreamerSidecarService {
     /// Creates a production instance targeting the real Go streamer executable.
     pub fn new() -> Self {
         Self {
-            status: Arc::new(RwLock::new(StreamerStatus::Stopped)),
-            lifecycle_lock: Arc::new(Mutex::new(())),
-            shutdown_handle: Arc::new(Mutex::new(None)),
-            port: Arc::new(RwLock::new(None)),
-            active_token_fp: Arc::new(RwLock::new(None)),
-            start_count: Arc::new(AtomicUsize::new(0)),
-            is_mock: false,
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(5))
-                .build()
-                .unwrap_or_default(),
+            inner: Arc::new(SidecarInner {
+                status: Arc::new(RwLock::new(StreamerStatus::Stopped)),
+                lifecycle_lock: Arc::new(Mutex::new(())),
+                shutdown_handle: Arc::new(Mutex::new(None)),
+                port: Arc::new(RwLock::new(None)),
+                active_token_fp: Arc::new(RwLock::new(None)),
+                active_token: Arc::new(RwLock::new(None)),
+                last_started_at: Arc::new(RwLock::new(None)),
+                recent_crashes: Arc::new(Mutex::new(VecDeque::new())),
+                is_app_shutting_down: Arc::new(AtomicBool::new(false)),
+                start_count: Arc::new(AtomicUsize::new(0)),
+                is_mock: false,
+                client: reqwest::Client::builder()
+                    .timeout(Duration::from_secs(5))
+                    .build()
+                    .unwrap_or_default(),
+            }),
         }
     }
 
     /// Creates a mock instance for testing without spawning external processes.
     pub fn new_mock(port: u16) -> Self {
         Self {
-            status: Arc::new(RwLock::new(StreamerStatus::Running {
-                port,
-                host: format!("http://127.0.0.1:{port}"),
-                pid: 9999,
-            })),
-            lifecycle_lock: Arc::new(Mutex::new(())),
-            shutdown_handle: Arc::new(Mutex::new(None)),
-            port: Arc::new(RwLock::new(Some(port))),
-            active_token_fp: Arc::new(RwLock::new(None)),
-            start_count: Arc::new(AtomicUsize::new(1)),
-            is_mock: true,
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(2))
-                .build()
-                .unwrap_or_default(),
+            inner: Arc::new(SidecarInner {
+                status: Arc::new(RwLock::new(StreamerStatus::Running {
+                    port,
+                    host: format!("http://127.0.0.1:{port}"),
+                    pid: 9999,
+                })),
+                lifecycle_lock: Arc::new(Mutex::new(())),
+                shutdown_handle: Arc::new(Mutex::new(None)),
+                port: Arc::new(RwLock::new(Some(port))),
+                active_token_fp: Arc::new(RwLock::new(None)),
+                active_token: Arc::new(RwLock::new(None)),
+                last_started_at: Arc::new(RwLock::new(None)),
+                recent_crashes: Arc::new(Mutex::new(VecDeque::new())),
+                is_app_shutting_down: Arc::new(AtomicBool::new(false)),
+                start_count: Arc::new(AtomicUsize::new(1)),
+                is_mock: true,
+                client: reqwest::Client::builder()
+                    .timeout(Duration::from_secs(2))
+                    .build()
+                    .unwrap_or_default(),
+            }),
+        }
+    }
+
+    /// Marks the desktop app as shutting down so any pending crash-restart is cancelled.
+    pub fn mark_app_shutting_down(&self) {
+        self.inner.is_app_shutting_down.store(true, Ordering::SeqCst);
+    }
+
+    /// Synchronous panic/drop fallback to clean up any verified Cineforge-owned `fsb.exe`.
+    pub fn force_cleanup_sync(&self) {
+        self.mark_app_shutting_down();
+        if self.inner.is_mock {
+            return;
+        }
+        if let Ok(exe_path) = Self::find_executable() {
+            force_cleanup_verified_pid_sync(&exe_path);
+        }
+    }
+
+    /// Cleans up any verified stale Cineforge-owned `fsb.exe` left behind by a previous crash.
+    pub async fn cleanup_stale_on_startup(&self) {
+        if self.inner.is_mock {
+            return;
+        }
+        let _guard = self.inner.lifecycle_lock.lock().await;
+        if matches!(*self.inner.status.read().await, StreamerStatus::Running { .. }) {
+            return;
+        }
+        if let Ok(exe_path) = Self::find_executable() {
+            cleanup_verified_leftover_process(&exe_path).await;
         }
     }
 
@@ -335,6 +483,52 @@ impl StreamerSidecarService {
     /// If the sidecar is already running with a different (or missing) token,
     /// it stops the existing process and restarts with the new token.
     pub async fn start_with_token(&self, bot_token: Option<&str>) -> Result<u16, String> {
+        self.inner.start_with_token(bot_token).await
+    }
+
+    /// Checks whether the streamer HTTP service is responsive on the given port.
+    pub async fn check_health(&self, port: u16) -> bool {
+        self.inner.check_health(port).await
+    }
+
+    /// Stops the running Go streamer sidecar process cleanly and purges temporary session files.
+    pub async fn stop(&self) -> Result<(), String> {
+        self.inner.stop().await
+    }
+
+    /// Stops the sidecar and permanently clears both plaintext and encrypted streamer session data.
+    /// Called on Telegram disconnect or account switch.
+    pub async fn clear_saved_session(&self) -> Result<(), String> {
+        self.inner.clear_saved_session().await
+    }
+
+    /// Returns the current sidecar status.
+    pub async fn get_status(&self) -> StreamerStatus {
+        self.inner.status.read().await.clone()
+    }
+
+    /// Returns the active port if the sidecar is running.
+    pub async fn get_port(&self) -> Option<u16> {
+        *self.inner.port.read().await
+    }
+
+    /// Constructs the direct streamer URL for a given message ID and auth hash.
+    pub async fn get_stream_url(&self, message_id: i64, hash: &str) -> Option<String> {
+        let port = self.get_port().await?;
+        Some(format!("http://127.0.0.1:{port}/stream/{message_id}?hash={hash}"))
+    }
+}
+
+impl SidecarInner {
+    fn start_with_token<'a>(
+        self: &'a Arc<Self>,
+        bot_token: Option<&'a str>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u16, String>> + Send + 'a>> {
+        Box::pin(async move {
+        if self.is_app_shutting_down.load(Ordering::SeqCst) {
+            return Err("Application is shutting down.".to_string());
+        }
+
         let _guard = self.lifecycle_lock.lock().await;
 
         let requested_token = bot_token.map(str::trim).filter(|t| !t.is_empty());
@@ -351,6 +545,7 @@ impl StreamerSidecarService {
             }
 
             *self.active_token_fp.write().await = requested_fp;
+            *self.active_token.write().await = requested_token.map(str::to_string);
             self.start_count.fetch_add(1, Ordering::SeqCst);
             *self.port.write().await = Some(p);
             *self.status.write().await = StreamerStatus::Running {
@@ -385,8 +580,8 @@ impl StreamerSidecarService {
 
         *self.status.write().await = StreamerStatus::Starting;
 
-        let exe_path = Self::find_executable()?;
-        let workdir = Self::find_workdir().unwrap_or_else(|_| PathBuf::from("."));
+        let exe_path = StreamerSidecarService::find_executable()?;
+        let workdir = StreamerSidecarService::find_workdir().unwrap_or_else(|_| PathBuf::from("."));
 
         // Terminate any verified leftover Cineforge streamer process before spawning a new one
         cleanup_verified_leftover_process(&exe_path).await;
@@ -409,10 +604,11 @@ impl StreamerSidecarService {
             }
             Err(first_err) => Err(first_err),
         }
+        })
     }
 
     async fn spawn_and_wait_once(
-        &self,
+        self: &Arc<Self>,
         exe_path: &Path,
         workdir: &Path,
         requested_token: Option<&str>,
@@ -443,6 +639,11 @@ impl StreamerSidecarService {
         log::info!("Starting Go streamer sidecar on {} (workdir: {:?})", host, workdir);
 
         let mut cmd = tokio::process::Command::new(exe_path);
+        #[cfg(target_os = "windows")]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         cmd.arg("run")
             .arg("--port")
             .arg(port.to_string())
@@ -455,16 +656,19 @@ impl StreamerSidecarService {
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
 
-        if let Ok(api_id) = std::env::var("TELEGRAM_API_ID").or_else(|_| std::env::var("API_ID")) {
-            if !api_id.trim().is_empty() {
-                cmd.env("API_ID", api_id.trim());
+        if let Ok((api_id, api_hash)) = crate::config::resolve_telegram_credentials() {
+            cmd.env("API_ID", api_id.to_string());
+            cmd.env("API_HASH", api_hash);
+        } else {
+            if let Ok(api_id) = std::env::var("API_ID") {
+                if !api_id.trim().is_empty() {
+                    cmd.env("API_ID", api_id.trim());
+                }
             }
-        }
-        if let Ok(api_hash) =
-            std::env::var("TELEGRAM_API_HASH").or_else(|_| std::env::var("API_HASH"))
-        {
-            if !api_hash.trim().is_empty() {
-                cmd.env("API_HASH", api_hash.trim());
+            if let Ok(api_hash) = std::env::var("API_HASH") {
+                if !api_hash.trim().is_empty() {
+                    cmd.env("API_HASH", api_hash.trim());
+                }
             }
         }
 
@@ -556,6 +760,8 @@ impl StreamerSidecarService {
 
         *self.port.write().await = Some(port);
         *self.active_token_fp.write().await = requested_fp;
+        *self.active_token.write().await = requested_token.map(str::to_string);
+        *self.last_started_at.write().await = Some(Instant::now());
         self.start_count.fetch_add(1, Ordering::SeqCst);
         *self.status.write().await = StreamerStatus::Running {
             port,
@@ -567,27 +773,95 @@ impl StreamerSidecarService {
         let (done_tx, done_rx) = oneshot::channel::<()>();
         *self.shutdown_handle.lock().await = Some((stop_tx, done_rx));
 
+        let weak_self: Weak<SidecarInner> = Arc::downgrade(self);
         let status_arc = Arc::clone(&self.status);
         let port_arc = Arc::clone(&self.port);
         let token_fp_arc = Arc::clone(&self.active_token_fp);
+        let token_arc = Arc::clone(&self.active_token);
+        let started_at_arc = Arc::clone(&self.last_started_at);
+        let crashes_arc = Arc::clone(&self.recent_crashes);
+        let shutting_down_arc = Arc::clone(&self.is_app_shutting_down);
 
         tokio::spawn(async move {
             tokio::select! {
                 _ = stop_rx => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    graceful_stop_child(&mut child, pid).await;
                     remove_pid_record();
                     log::info!("Go streamer sidecar process stopped.");
                 }
                 exit_res = child.wait() => {
                     remove_pid_record();
                     if let Ok(exit_status) = exit_res {
-                        log::warn!("Go streamer sidecar process exited: {:?}", exit_status);
+                        log::warn!("Go streamer sidecar process exited unexpectedly: {:?}", exit_status);
                         *status_arc.write().await = StreamerStatus::Exited {
                             code: exit_status.code(),
                         };
                         *port_arc.write().await = None;
                         *token_fp_arc.write().await = None;
+
+                        let saved_token = token_arc.read().await.clone();
+                        if !shutting_down_arc.load(Ordering::SeqCst) {
+                            if let Some(token) = saved_token {
+                                let now = Instant::now();
+                                let ran_healthy = started_at_arc
+                                    .read()
+                                    .await
+                                    .map(|t| now.duration_since(t) >= Duration::from_secs(30))
+                                    .unwrap_or(false);
+
+                                let backoff_opt = {
+                                    let mut crashes = crashes_arc.lock().await;
+                                    if ran_healthy {
+                                        crashes.clear();
+                                    } else {
+                                        while let Some(front) = crashes.front() {
+                                            if now.duration_since(*front) > Duration::from_secs(60) {
+                                                crashes.pop_front();
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                    }
+
+                                    if crashes.len() >= 3 {
+                                        None
+                                    } else {
+                                        crashes.push_back(now);
+                                        let delay = match crashes.len() {
+                                            1 => Duration::from_secs(1),
+                                            2 => Duration::from_secs(3),
+                                            _ => Duration::from_secs(8),
+                                        };
+                                        Some(delay)
+                                    }
+                                };
+
+                                match backoff_opt {
+                                    Some(delay) => {
+                                        log::info!(
+                                            "Scheduling safe Go streamer sidecar restart in {}s...",
+                                            delay.as_secs()
+                                        );
+                                        tokio::spawn(async move {
+                                            tokio::time::sleep(delay).await;
+                                            if shutting_down_arc.load(Ordering::SeqCst) {
+                                                return;
+                                            }
+                                            if let Some(inner) = weak_self.upgrade() {
+                                                if let Err(err) = inner.start_with_token(Some(token.as_str())).await {
+                                                    log::warn!("Auto-restart of Go streamer sidecar failed: {err}");
+                                                }
+                                            }
+                                        });
+                                    }
+                                    None => {
+                                        log::error!(
+                                            "Go streamer sidecar crashed 3 times within 60s; pausing automatic restart to avoid a rapid restart loop."
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -602,7 +876,7 @@ impl StreamerSidecarService {
     }
 
     /// Checks whether the streamer HTTP service is responsive on the given port.
-    pub async fn check_health(&self, port: u16) -> bool {
+    async fn check_health(&self, port: u16) -> bool {
         let url = format!("http://127.0.0.1:{port}/");
         match self.client.get(&url).send().await {
             Ok(resp) => resp.status().is_success(),
@@ -612,11 +886,12 @@ impl StreamerSidecarService {
 
     async fn stop_locked(&self) -> Result<(), String> {
         let active_fp = *self.active_token_fp.read().await;
+        *self.active_token.write().await = None;
         let handle = self.shutdown_handle.lock().await.take();
         if let Some((stop_tx, done_rx)) = handle {
             log::info!("Terminating Go streamer sidecar process...");
             let _ = stop_tx.send(());
-            let _ = tokio::time::timeout(Duration::from_secs(3), done_rx).await;
+            let _ = tokio::time::timeout(Duration::from_secs(4), done_rx).await;
         }
 
         *self.status.write().await = StreamerStatus::Stopped;
@@ -625,7 +900,7 @@ impl StreamerSidecarService {
         remove_pid_record();
 
         // Persist the latest SQLite session encrypted with DPAPI, then remove plaintext files
-        if let Ok(workdir) = Self::find_workdir() {
+        if let Ok(workdir) = StreamerSidecarService::find_workdir() {
             persist_session_if_present(&workdir, active_fp);
             remove_plaintext_session_files(&workdir);
         }
@@ -633,19 +908,20 @@ impl StreamerSidecarService {
     }
 
     /// Stops the running Go streamer sidecar process cleanly and purges temporary session files.
-    pub async fn stop(&self) -> Result<(), String> {
+    async fn stop(&self) -> Result<(), String> {
         let _guard = self.lifecycle_lock.lock().await;
         self.stop_locked().await
     }
 
     /// Stops the sidecar and permanently clears both plaintext and encrypted streamer session data.
     /// Called on Telegram disconnect or account switch.
-    pub async fn clear_saved_session(&self) -> Result<(), String> {
+    async fn clear_saved_session(&self) -> Result<(), String> {
         let _guard = self.lifecycle_lock.lock().await;
+        *self.active_token.write().await = None;
         let handle = self.shutdown_handle.lock().await.take();
         if let Some((stop_tx, done_rx)) = handle {
             let _ = stop_tx.send(());
-            let _ = tokio::time::timeout(Duration::from_secs(3), done_rx).await;
+            let _ = tokio::time::timeout(Duration::from_secs(4), done_rx).await;
         }
 
         *self.status.write().await = StreamerStatus::Stopped;
@@ -653,29 +929,13 @@ impl StreamerSidecarService {
         *self.active_token_fp.write().await = None;
         remove_pid_record();
 
-        if let Ok(workdir) = Self::find_workdir() {
+        if let Ok(workdir) = StreamerSidecarService::find_workdir() {
             remove_plaintext_session_files(&workdir);
         }
         if let Err(err) = storage::delete_encrypted_streamer_session() {
             log::warn!("Failed to delete encrypted streamer session: {err}");
         }
         Ok(())
-    }
-
-    /// Returns the current sidecar status.
-    pub async fn get_status(&self) -> StreamerStatus {
-        self.status.read().await.clone()
-    }
-
-    /// Returns the active port if the sidecar is running.
-    pub async fn get_port(&self) -> Option<u16> {
-        *self.port.read().await
-    }
-
-    /// Constructs the direct streamer URL for a given message ID and auth hash.
-    pub async fn get_stream_url(&self, message_id: i64, hash: &str) -> Option<String> {
-        let port = self.get_port().await?;
-        Some(format!("http://127.0.0.1:{port}/stream/{message_id}?hash={hash}"))
     }
 }
 
@@ -808,12 +1068,12 @@ mod tests {
     #[tokio::test]
     async fn test_mock_streamer_start_with_token() {
         let service = StreamerSidecarService::new_mock(59199);
-        assert_eq!(service.start_count.load(Ordering::SeqCst), 1);
+        assert_eq!(service.inner.start_count.load(Ordering::SeqCst), 1);
 
         // Starting without a token reuses the initial token-less instance
         let port0 = service.start().await.expect("Mock start should succeed");
         assert_eq!(port0, 59199);
-        assert_eq!(service.start_count.load(Ordering::SeqCst), 1);
+        assert_eq!(service.inner.start_count.load(Ordering::SeqCst), 1);
 
         // Switching from no token to personal bot token must rebind/restart (start_count increments)
         let port1 = service
@@ -821,9 +1081,9 @@ mod tests {
             .await
             .expect("Mock start with personal token should succeed");
         assert_eq!(port1, 59199);
-        assert_eq!(service.start_count.load(Ordering::SeqCst), 2);
+        assert_eq!(service.inner.start_count.load(Ordering::SeqCst), 2);
         assert_eq!(
-            *service.active_token_fp.read().await,
+            *service.inner.active_token_fp.read().await,
             Some(token_fingerprint("123456:personal_bot_token_a"))
         );
 
@@ -833,7 +1093,7 @@ mod tests {
             .await
             .expect("Reuse with same token should succeed");
         assert_eq!(port2, 59199);
-        assert_eq!(service.start_count.load(Ordering::SeqCst), 2);
+        assert_eq!(service.inner.start_count.load(Ordering::SeqCst), 2);
 
         // Switching to a DIFFERENT personal token restarts with the new token
         let port3 = service
@@ -841,14 +1101,14 @@ mod tests {
             .await
             .expect("Restart with new token should succeed");
         assert_eq!(port3, 59199);
-        assert_eq!(service.start_count.load(Ordering::SeqCst), 3);
+        assert_eq!(service.inner.start_count.load(Ordering::SeqCst), 3);
         assert_eq!(
-            *service.active_token_fp.read().await,
+            *service.inner.active_token_fp.read().await,
             Some(token_fingerprint("789012:personal_bot_token_b"))
         );
 
         service.stop().await.expect("Stop should succeed");
-        assert!(service.active_token_fp.read().await.is_none());
+        assert!(service.inner.active_token_fp.read().await.is_none());
     }
 
     #[tokio::test]
@@ -877,13 +1137,13 @@ mod tests {
 
         // Wait briefly for the spawned warmup task to configure the mock sidecar token
         for _ in 0..20 {
-            if *sidecar.active_token_fp.read().await == Some(token_fingerprint("warmup_mock_token")) {
+            if *sidecar.inner.active_token_fp.read().await == Some(token_fingerprint("warmup_mock_token")) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert_eq!(
-            *sidecar.active_token_fp.read().await,
+            *sidecar.inner.active_token_fp.read().await,
             Some(token_fingerprint("warmup_mock_token"))
         );
 
@@ -892,7 +1152,7 @@ mod tests {
             .await
             .expect("clear_saved_session should succeed");
         assert_eq!(sidecar.get_status().await, StreamerStatus::Stopped);
-        assert!(sidecar.active_token_fp.read().await.is_none());
+        assert!(sidecar.inner.active_token_fp.read().await.is_none());
     }
 
     #[test]
@@ -957,6 +1217,14 @@ mod tests {
         provisioning.clear_runtime_tokens().await;
         tokio::time::sleep(Duration::from_millis(80)).await;
 
-        assert!(sidecar.active_token_fp.read().await.is_none());
+        assert!(sidecar.inner.active_token_fp.read().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_flag_blocks_new_starts() {
+        let service = StreamerSidecarService::new_mock(59202);
+        service.mark_app_shutting_down();
+        let res = service.start_with_token(Some("123:abc")).await;
+        assert!(res.is_err());
     }
 }

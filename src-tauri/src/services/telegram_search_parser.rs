@@ -232,6 +232,10 @@ pub fn detect_channel_requirement(
     ];
 
     let has_fsub_indicator = fsub_indicators.iter().any(|&k| lower_text.contains(k));
+    let has_join_intent_text = lower_text.contains("join")
+        || lower_text.contains("subscribe")
+        || lower_text.contains("member");
+    let mut has_join_intent_button = false;
 
     let mut detected_invite_url: Option<String> = None;
     let mut detected_username: Option<String> = None;
@@ -253,6 +257,9 @@ pub fn detect_channel_requirement(
     // 1. Scan buttons for channel links and retry actions
     for btn in buttons {
         let btn_text_lower = btn.text.to_lowercase();
+        if btn_text_lower.contains("join") || btn_text_lower.contains("subscribe") {
+            has_join_intent_button = true;
+        }
 
         let is_retry_text = btn_text_lower.contains("try")
             || btn_text_lower.contains("again")
@@ -381,8 +388,14 @@ pub fn detect_channel_requirement(
         }
     }
 
-    // Only qualify as an FSub gate if either an explicit FSub indicator exists OR valid Telegram channel links were found
-    if has_fsub_indicator || !channel_urls.is_empty() {
+    // Only qualify as an FSub gate if an explicit FSub indicator exists OR
+    // valid Telegram channel links are paired with explicit join/retry intent.
+    // A bare "UPDATES" channel link on a results message is NOT a membership gate.
+    let has_explicit_gate_signal = has_fsub_indicator
+        || (!channel_urls.is_empty()
+            && (has_join_intent_text || has_join_intent_button || retry_callback.is_some()));
+
+    if has_explicit_gate_signal {
         let channel_title = detected_username.as_ref().map(|u| format!("@{u}"));
         Some(ChannelRequirement {
             required: true,
@@ -661,6 +674,11 @@ pub fn normalize_button(
         playback_mode,
         compatibility_reason: None,
         page_number,
+        media_type: Some("movie".to_string()),
+        original_filename: Some(btn_text.to_string()),
+        season: None,
+        episode: None,
+        episode_title: None,
     })
 }
 
@@ -920,5 +938,29 @@ mod tests {
             detect_unavailable_file_message("Preparing your movie, please wait..."),
             None
         );
+    }
+
+    #[test]
+    fn test_updates_button_with_file_is_not_treated_as_channel_gate() {
+        let msg = RawBotMessage {
+            message_id: 555,
+            text: "HEY user,\nHERE I FOUND FOR YOUR SEARCH The Man from UNCLE 2015...\nTHIS MESSAGE WILL BE AUTO DELETE AFTER 1h TO AVOID COPYRIGHT ISSUES".to_string(),
+            buttons: vec![
+                RawInlineButton {
+                    text: "UPDATES".to_string(),
+                    callback_data: None,
+                    url: Some("https://t.me/spoty_updates".to_string()),
+                },
+                RawInlineButton {
+                    text: "[700.46 MB] The Man from UNCLE (2015) 720p BDRip x264".to_string(),
+                    callback_data: None,
+                    url: Some("https://t.me/Spoty_xbot?start=uncle_720p".to_string()),
+                },
+            ],
+        };
+
+        let (candidates, _, _, channel_req) = parse_bot_response(&msg, "Spoty_xbot", 1);
+        assert_eq!(candidates.len(), 1);
+        assert!(channel_req.is_none(), "Bare UPDATES link must not trigger channel_requirement");
     }
 }

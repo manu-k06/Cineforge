@@ -1,17 +1,31 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react'
-import { Search, X, Loader2, Film, Star, ChevronDown, Check, RefreshCw } from 'lucide-react'
+import { Search, X, Loader2, Film, Star, ChevronDown, Check, RefreshCw, Clock } from 'lucide-react'
 import { searchTmdbTitles } from '../services/api'
 
-const QUICK_SUGGESTIONS = [
-  'Avengers',
-  'Oppenheimer',
-  'Interstellar',
-  'Dark Knight',
-  'Dune',
-  'Spider-Man',
-  'Breaking Bad',
-  'Inception',
-]
+const RECENT_SEARCHES_KEY = 'cineforge_recent_searches'
+
+function loadRecentSearches() {
+  try {
+    const raw = localStorage.getItem(RECENT_SEARCHES_KEY)
+    const parsed = raw ? JSON.parse(raw) : []
+    return Array.isArray(parsed) ? parsed.filter((s) => typeof s === 'string' && s.trim()) : []
+  } catch {
+    return []
+  }
+}
+
+function saveRecentSearch(term) {
+  const clean = (term || '').trim()
+  if (!clean) return loadRecentSearches()
+  const existing = loadRecentSearches().filter((s) => s.toLowerCase() !== clean.toLowerCase())
+  const next = [clean, ...existing].slice(0, 8)
+  try {
+    localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(next))
+  } catch {
+    // Ignore storage quota errors
+  }
+  return next
+}
 
 const FILTER_OPTIONS = [
   { id: 'all', label: 'Movies & TV' },
@@ -24,6 +38,7 @@ export default function SearchModal({
   initialQuery = '',
   onClose,
   onSelectTitle,
+  onSubmitSearch,
 }) {
   const [query, setQuery] = useState('')
   const [selectedFilter, setSelectedFilter] = useState(FILTER_OPTIONS[0])
@@ -32,6 +47,7 @@ export default function SearchModal({
   const [isLoadingTitles, setIsLoadingTitles] = useState(false)
   const [searchError, setSearchError] = useState(null)
   const [hasSearched, setHasSearched] = useState(false)
+  const [recentSearches, setRecentSearches] = useState(() => loadRecentSearches())
   const inputRef = useRef(null)
   const filterRef = useRef(null)
   const requestSeqRef = useRef(0)
@@ -135,21 +151,43 @@ export default function SearchModal({
 
   const handleSubmit = (e) => {
     e?.preventDefault()
-    if (query.trim().length >= 1) {
-      runTitleSearch(query.trim(), selectedFilter.id)
+    const trimmed = query.trim()
+    if (!trimmed) return
+    setRecentSearches(saveRecentSearch(trimmed))
+    if (onSubmitSearch) {
+      onSubmitSearch(trimmed, selectedFilter.id)
+      onClose()
+    } else {
+      runTitleSearch(trimmed, selectedFilter.id)
     }
   }
 
   const handleTitleClick = (item) => {
+    setRecentSearches(saveRecentSearch(item?.title || query))
     if (onSelectTitle) {
       onSelectTitle(item)
     }
     onClose()
   }
 
-  const handleChipClick = (chipTitle) => {
-    setQuery(chipTitle)
-    runTitleSearch(chipTitle, selectedFilter.id)
+  const handleRecentClick = (recentTerm) => {
+    setQuery(recentTerm)
+    setRecentSearches(saveRecentSearch(recentTerm))
+    if (onSubmitSearch) {
+      onSubmitSearch(recentTerm, selectedFilter.id)
+      onClose()
+    } else {
+      runTitleSearch(recentTerm, selectedFilter.id)
+    }
+  }
+
+  const handleClearRecent = () => {
+    try {
+      localStorage.removeItem(RECENT_SEARCHES_KEY)
+    } catch {
+      // Ignore storage errors
+    }
+    setRecentSearches([])
   }
 
   return (
@@ -231,6 +269,10 @@ export default function SearchModal({
               </div>
             )}
           </div>
+
+          <button type="submit" className="btn btn-primary btn-sm" style={{ flexShrink: 0 }}>
+            Search
+          </button>
         </form>
 
         {/* Subtext info */}
@@ -321,22 +363,38 @@ export default function SearchModal({
           </div>
         )}
 
-        {/* Quick Search Chips */}
+        {/* Recent Searches (when search field is empty) */}
         {!isLoadingTitles && !hasSearched && titleMatches.length === 0 && (
-          <div className="search-modal-quick-chips">
-            <span className="quick-chips-label">Popular searches:</span>
-            <div className="quick-chips-list">
-              {QUICK_SUGGESTIONS.map((item) => (
+          <div className="search-history-section">
+            <div className="search-history-header">
+              <span className="search-history-label">
+                {recentSearches.length > 0 ? 'Search History' : 'Type a movie or TV show and press Enter'}
+              </span>
+              {recentSearches.length > 0 && (
                 <button
-                  key={item}
                   type="button"
-                  className="quick-chip-button"
-                  onClick={() => handleChipClick(item)}
+                  className="search-history-clear"
+                  onClick={handleClearRecent}
                 >
-                  {item}
+                  Clear history
                 </button>
-              ))}
+              )}
             </div>
+            {recentSearches.length > 0 && (
+              <div className="search-history-list">
+                {recentSearches.map((item) => (
+                  <button
+                    key={item}
+                    type="button"
+                    className="search-history-row"
+                    onClick={() => handleRecentClick(item)}
+                  >
+                    <Clock size={14} className="search-history-icon" />
+                    <span>{item}</span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </div>

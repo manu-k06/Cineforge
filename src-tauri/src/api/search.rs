@@ -11,11 +11,13 @@ use std::sync::Arc;
 use crate::models::delivery::{CandidateDeliveryRequest, CandidateDeliveryResponse};
 use crate::models::search::{
     SearchResponse, SearchSuggestionsResponse, SelectedResultRequest, SelectedResultResponse,
+    TvBotStepResponse, TvDeliverRequest, TvEpisodesPollResponse, TvStepRequest,
 };
 use crate::services::telegram_delivery::{
     JoinChannelOutcome, TelegramDeliveryError, TelegramDeliveryService,
 };
 use crate::services::telegram_search::{TelegramSearchError, TelegramSearchService};
+use crate::services::telegram_tv_search::{TelegramTvSearchError, TelegramTvSearchService};
 
 #[derive(Debug, Deserialize)]
 pub struct SearchQueryParams {
@@ -39,8 +41,36 @@ pub struct VersionsQueryParams {
 
 pub struct SearchApiState {
     pub search_service: Arc<TelegramSearchService>,
+    pub tv_search_service: Arc<TelegramTvSearchService>,
     pub delivery_service: Arc<TelegramDeliveryService>,
     pub axum_port: u16,
+}
+
+fn map_tv_error(err: TelegramTvSearchError) -> (StatusCode, Json<serde_json::Value>) {
+    match err {
+        TelegramTvSearchError::NotConnected => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "detail": "Your Telegram account is not connected. Please connect your account in Cineforge settings to search TV shows."
+            })),
+        ),
+        TelegramTvSearchError::SessionInvalid => (
+            StatusCode::CONFLICT,
+            Json(json!({ "detail": err.to_string() })),
+        ),
+        TelegramTvSearchError::EpisodeNotFound | TelegramTvSearchError::ShowMatchNotFound(_, _) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "detail": err.to_string() })),
+        ),
+        TelegramTvSearchError::Timeout(_, _) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({ "detail": err.to_string() })),
+        ),
+        TelegramTvSearchError::General(msg) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "detail": msg })),
+        ),
+    }
 }
 
 fn map_search_error(err: TelegramSearchError) -> (StatusCode, Json<serde_json::Value>) {
@@ -219,14 +249,110 @@ async fn join_channel_handler(
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct TvEpisodesQueryParams {
+    pub session_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TvSearchQueryParams {
+    pub q: Option<String>,
+    pub query: Option<String>,
+    pub year: Option<i32>,
+    #[serde(rename = "type")]
+    pub media_type: Option<String>,
+}
+
+async fn tv_search_handler(
+    State(state): State<Arc<SearchApiState>>,
+    Query(params): Query<TvSearchQueryParams>,
+) -> Result<Json<TvBotStepResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let query = params.q.or(params.query).unwrap_or_default();
+    if query.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "detail": "Show query 'q' is required." })),
+        ));
+    }
+    state
+        .tv_search_service
+        .start_tv_search_with_context(&query, params.year, params.media_type.as_deref())
+        .await
+        .map(Json)
+        .map_err(map_tv_error)
+}
+
+async fn tv_step_handler(
+    State(state): State<Arc<SearchApiState>>,
+    Json(payload): Json<TvStepRequest>,
+) -> Result<Json<TvBotStepResponse>, (StatusCode, Json<serde_json::Value>)> {
+    state
+        .tv_search_service
+        .advance_tv_step(&payload)
+        .await
+        .map(Json)
+        .map_err(map_tv_error)
+}
+
+async fn tv_episodes_handler(
+    State(state): State<Arc<SearchApiState>>,
+    Query(params): Query<TvEpisodesQueryParams>,
+) -> Result<Json<TvEpisodesPollResponse>, (StatusCode, Json<serde_json::Value>)> {
+    state
+        .tv_search_service
+        .poll_tv_episodes(&params.session_id)
+        .await
+        .map(Json)
+        .map_err(map_tv_error)
+}
+
+async fn tv_deliver_handler(
+    State(state): State<Arc<SearchApiState>>,
+    Json(payload): Json<TvDeliverRequest>,
+) -> Result<Json<CandidateDeliveryResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let saved = state
+        .tv_search_service
+        .resolve_saved_episode(&payload.tv_session_id, &payload.candidate_id)
+        .await
+        .map_err(map_tv_error)?;
+
+    match state
+        .delivery_service
+        .deliver_verified_message(
+            &saved.source_bot,
+            saved.source_message_id,
+            Some(&saved.title),
+            state.axum_port,
+        )
+        .await
+    {
+        Ok(res) => Ok(Json(res)),
+        Err(TelegramDeliveryError::NotConnected) => Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "detail": "Your Telegram account is not connected. Please connect your account in Cineforge settings."
+            })),
+        )),
+        Err(err) => Err((
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "detail": err.to_string() })),
+        )),
+    }
+}
+
 /// Creates the Axum router for search, candidate delivery, and result selection endpoints.
 pub fn create_search_router(
     search_service: Arc<TelegramSearchService>,
     delivery_service: Arc<TelegramDeliveryService>,
     axum_port: u16,
 ) -> Router {
+    let tv_search_service = Arc::new(TelegramTvSearchService::new(
+        search_service.auth_service(),
+        Arc::clone(&delivery_service),
+    ));
     let state = Arc::new(SearchApiState {
         search_service,
+        tv_search_service,
         delivery_service,
         axum_port,
     });
@@ -238,5 +364,9 @@ pub fn create_search_router(
         .route("/search/versions", get(find_versions_handler))
         .route("/search/deliver", post(deliver_candidate_handler))
         .route("/search/fsub/join", post(join_channel_handler))
+        .route("/tv/search", get(tv_search_handler))
+        .route("/tv/step", post(tv_step_handler))
+        .route("/tv/episodes", get(tv_episodes_handler))
+        .route("/tv/deliver", post(tv_deliver_handler))
         .with_state(state)
 }

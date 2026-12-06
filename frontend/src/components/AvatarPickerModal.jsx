@@ -1,237 +1,220 @@
-import React, { useEffect } from 'react'
+import React, { useEffect, useRef } from 'react'
+import { createPortal } from 'react-dom'
 import { X, Check } from 'lucide-react'
 import { SUPERHERO_AVATARS } from '../utils/avatars'
 
 export default function AvatarPickerModal({ isOpen, onClose, currentAvatarId, onSelectAvatar }) {
+  const scrollContainerRef = useRef(null)
+  const isClosingRef = useRef(false)
+
   useEffect(() => {
+    if (!isOpen) return
+    isClosingRef.current = false
+
+    const prevBodyOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+
     const handleKeyDown = (e) => {
-      if (e.key === 'Escape' && isOpen) {
+      if (e.key === 'Escape') {
         onClose()
       }
     }
     window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
+
+    const rafId = requestAnimationFrame(() => {
+      scrollContainerRef.current?.focus({ preventScroll: true })
+    })
+
+    return () => {
+      cancelAnimationFrame(rafId)
+      window.removeEventListener('keydown', handleKeyDown)
+      document.body.style.overflow = prevBodyOverflow
+    }
   }, [isOpen, onClose])
+
+  const handleListKeyDown = (e) => {
+    const el = scrollContainerRef.current
+    if (!el) return
+
+    const step = 72
+    const pageStep = Math.max(120, el.clientHeight - 48)
+
+    switch (e.key) {
+      case 'ArrowDown':
+        e.preventDefault()
+        el.scrollBy({ top: step, behavior: 'auto' })
+        break
+      case 'ArrowUp':
+        e.preventDefault()
+        el.scrollBy({ top: -step, behavior: 'auto' })
+        break
+      case 'PageDown':
+        e.preventDefault()
+        el.scrollBy({ top: pageStep, behavior: 'auto' })
+        break
+      case 'PageUp':
+        e.preventDefault()
+        el.scrollBy({ top: -pageStep, behavior: 'auto' })
+        break
+      case 'Home':
+        e.preventDefault()
+        el.scrollTo({ top: 0, behavior: 'auto' })
+        break
+      case 'End':
+        e.preventDefault()
+        el.scrollTo({ top: el.scrollHeight, behavior: 'auto' })
+        break
+      default:
+        break
+    }
+  }
 
   if (!isOpen) return null
 
-  return (
+  const modalContent = (
     <div
-      style={{
-        position: 'fixed',
-        inset: 0,
-        zIndex: 10000,
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        backgroundColor: 'rgba(5, 7, 12, 0.85)',
-        backdropFilter: 'blur(8px)',
-        padding: '16px',
-      }}
+      className="avatar-picker-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="avatar-picker-title"
       onClick={onClose}
     >
-      <div
-        style={{
-          width: '100%',
-          maxWidth: '560px',
-          maxHeight: '90vh',
-          backgroundColor: '#11131a',
-          border: '1px solid rgba(255, 255, 255, 0.12)',
-          borderRadius: '18px',
-          boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.8), 0 0 35px rgba(229, 0, 0, 0.2)',
-          overflow: 'hidden',
-          display: 'flex',
-          flexDirection: 'column',
-          animation: 'fadeIn 0.2s ease-out',
-        }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        {/* Header */}
-        <div
-          style={{
-            padding: '20px 24px 16px',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            borderBottom: '1px solid rgba(255, 255, 255, 0.08)',
-          }}
-        >
+      <div className="avatar-picker-card" onClick={(e) => e.stopPropagation()}>
+        {/* Fixed Header */}
+        <div className="avatar-picker-header">
           <div>
-            <h3
-              style={{
-                margin: 0,
-                fontSize: '18px',
-                fontWeight: '800',
-                color: '#ffffff',
-                letterSpacing: '-0.3px',
-              }}
-            >
+            <h3 id="avatar-picker-title" className="avatar-picker-title">
               Choose Your Superhero Avatar
             </h3>
-            <p style={{ margin: '4px 0 0', fontSize: '13px', color: '#8e95a5' }}>
+            <p className="avatar-picker-subtitle">
               Select an emblem to personalize your Cineforge cinema persona
             </p>
           </div>
           <button
+            type="button"
             onClick={onClose}
-            style={{
-              background: 'transparent',
-              border: 'none',
-              color: '#8e95a5',
-              cursor: 'pointer',
-              padding: '6px',
-              borderRadius: '8px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              transition: 'color 0.2s',
-            }}
+            className="avatar-picker-close"
             aria-label="Close"
           >
             <X size={20} />
           </button>
         </div>
 
-        {/* Avatar Grid */}
+        {/* Scrollable Avatar List */}
         <div
-          style={{
-            padding: '20px 24px',
-            overflowY: 'auto',
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fill, minmax(76px, 1fr))',
-            gap: '14px',
-            maxHeight: '60vh',
-          }}
+          ref={scrollContainerRef}
+          tabIndex={0}
+          role="region"
+          aria-label="Superhero avatar list"
+          className="avatar-picker-body"
+          onKeyDown={handleListKeyDown}
         >
-          {SUPERHERO_AVATARS.map((avatar) => {
-            const isSelected = (currentAvatarId || 'spider_man') === avatar.id
-            return (
-              <button
-                key={avatar.id}
-                type="button"
-                onClick={() => {
-                  onSelectAvatar(avatar.id)
-                  onClose()
-                }}
-                style={{
-                  position: 'relative',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  alignItems: 'center',
-                  background: isSelected ? 'rgba(255, 255, 255, 0.08)' : 'rgba(255, 255, 255, 0.02)',
-                  border: isSelected
-                    ? `2px solid ${avatar.color || '#E50000'}`
-                    : '1px solid rgba(255, 255, 255, 0.08)',
-                  borderRadius: '12px',
-                  padding: '10px 6px 8px',
-                  cursor: 'pointer',
-                  transition: 'all 0.2s ease',
-                  boxShadow: isSelected ? `0 0 16px ${avatar.color}40` : 'none',
-                }}
-                title={avatar.name}
-              >
-                {/* Avatar Icon */}
-                <div
+          <div className="avatar-picker-grid">
+            {SUPERHERO_AVATARS.map((avatar) => {
+              const isSelected = (currentAvatarId || 'spider_man') === avatar.id
+              return (
+                <button
+                  key={avatar.id}
+                  type="button"
+                  onClick={() => {
+                    if (isClosingRef.current) return
+                    isClosingRef.current = true
+                    onSelectAvatar(avatar.id)
+                    onClose()
+                  }}
                   style={{
-                    width: '54px',
-                    height: '54px',
-                    borderRadius: '50%',
+                    position: 'relative',
                     display: 'flex',
+                    flexDirection: 'column',
                     alignItems: 'center',
-                    justifyContent: 'center',
-                    overflow: 'hidden',
-                    backgroundColor: 'rgba(0, 0, 0, 0.2)',
+                    background: isSelected
+                      ? 'rgba(255, 255, 255, 0.08)'
+                      : 'rgba(255, 255, 255, 0.02)',
+                    border: isSelected
+                      ? `2px solid ${avatar.color || '#E50000'}`
+                      : '1px solid rgba(255, 255, 255, 0.08)',
+                    borderRadius: '12px',
+                    padding: '10px 6px 8px',
+                    cursor: 'pointer',
+                    transition: 'all 0.2s ease',
+                    boxShadow: isSelected ? `0 0 16px ${avatar.color}40` : 'none',
                   }}
+                  title={avatar.name}
                 >
-                  <img
-                    src={avatar.src}
-                    alt={avatar.name}
-                    style={{
-                      width: '100%',
-                      height: '100%',
-                      objectFit: 'contain',
-                      transition: 'transform 0.2s ease',
-                    }}
-                  />
-                </div>
-
-                {/* Name Label */}
-                <span
-                  style={{
-                    marginTop: '6px',
-                    fontSize: '11px',
-                    fontWeight: isSelected ? '700' : '500',
-                    color: isSelected ? '#ffffff' : '#9ca3af',
-                    textAlign: 'center',
-                    whiteSpace: 'nowrap',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    width: '100%',
-                    maxWidth: '70px',
-                  }}
-                >
-                  {avatar.name}
-                </span>
-
-                {/* Selected Check Badge */}
-                {isSelected && (
+                  {/* Avatar Icon */}
                   <div
                     style={{
-                      position: 'absolute',
-                      top: '4px',
-                      right: '4px',
-                      width: '18px',
-                      height: '18px',
+                      width: '54px',
+                      height: '54px',
                       borderRadius: '50%',
-                      backgroundColor: avatar.color || '#E50000',
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'center',
-                      color: '#ffffff',
-                      boxShadow: '0 2px 6px rgba(0,0,0,0.5)',
+                      overflow: 'hidden',
+                      backgroundColor: 'rgba(0, 0, 0, 0.2)',
                     }}
                   >
-                    <Check size={11} strokeWidth={3} />
+                    <img
+                      src={avatar.src}
+                      alt={avatar.name}
+                      style={{
+                        width: '100%',
+                        height: '100%',
+                        objectFit: 'contain',
+                        transition: 'transform 0.2s ease',
+                      }}
+                    />
                   </div>
-                )}
-              </button>
-            )
-          })}
-        </div>
 
-        {/* Footer */}
-        <div
-          style={{
-            padding: '14px 24px',
-            borderTop: '1px solid rgba(255, 255, 255, 0.08)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            backgroundColor: 'rgba(0, 0, 0, 0.2)',
-          }}
-        >
-          <span style={{ fontSize: '12px', color: '#8e95a5' }}>
-            24 Superhero Emblems Available
-          </span>
-          <button
-            type="button"
-            onClick={onClose}
-            style={{
-              padding: '8px 18px',
-              backgroundColor: 'rgba(255, 255, 255, 0.08)',
-              border: '1px solid rgba(255, 255, 255, 0.12)',
-              borderRadius: '8px',
-              color: '#ffffff',
-              fontSize: '13px',
-              fontWeight: '600',
-              cursor: 'pointer',
-              transition: 'background-color 0.2s',
-            }}
-          >
-            Done
-          </button>
+                  {/* Name Label */}
+                  <span
+                    style={{
+                      marginTop: '6px',
+                      fontSize: '11px',
+                      fontWeight: isSelected ? '700' : '500',
+                      color: isSelected ? '#ffffff' : '#9ca3af',
+                      textAlign: 'center',
+                      whiteSpace: 'nowrap',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      width: '100%',
+                      maxWidth: '70px',
+                    }}
+                  >
+                    {avatar.name}
+                  </span>
+
+                  {/* Selected Check Badge */}
+                  {isSelected && (
+                    <div
+                      style={{
+                        position: 'absolute',
+                        top: '4px',
+                        right: '4px',
+                        width: '18px',
+                        height: '18px',
+                        borderRadius: '50%',
+                        backgroundColor: avatar.color || '#E50000',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        color: '#ffffff',
+                        boxShadow: '0 2px 6px rgba(0,0,0,0.5)',
+                      }}
+                    >
+                      <Check size={11} strokeWidth={3} />
+                    </div>
+                  )}
+                </button>
+              )
+            })}
+          </div>
         </div>
       </div>
     </div>
   )
+
+  return typeof document !== 'undefined'
+    ? createPortal(modalContent, document.body)
+    : modalContent
 }

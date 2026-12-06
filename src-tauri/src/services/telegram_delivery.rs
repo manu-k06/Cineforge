@@ -83,7 +83,7 @@ fn extract_buttons_from_reply_markup(
 }
 
 #[derive(Debug, Clone)]
-struct BotMediaDoc {
+pub(crate) struct BotMediaDoc {
     pub file_name: String,
     pub mime_type: String,
     pub file_size: i64,
@@ -91,7 +91,7 @@ struct BotMediaDoc {
 }
 
 #[derive(Debug, Clone)]
-struct BotChatMessage {
+pub(crate) struct BotChatMessage {
     pub id: i32,
     pub out: bool,
     pub edit_date: Option<i32>,
@@ -108,7 +108,7 @@ struct CapturedMedia {
     pub file_size: i64,
 }
 
-fn extract_bot_chat_message(m: &grammers_tl_types::enums::Message) -> Option<BotChatMessage> {
+pub(crate) fn extract_bot_chat_message(m: &grammers_tl_types::enums::Message) -> Option<BotChatMessage> {
     let grammers_tl_types::enums::Message::Message(msg) = m else {
         return None;
     };
@@ -158,7 +158,7 @@ fn extract_bot_chat_message(m: &grammers_tl_types::enums::Message) -> Option<Bot
 }
 
 /// Ensures we never confuse an FSub gate sticker, thumbnail, or promotional banner with the video file.
-fn is_genuine_media_doc(msg: &BotChatMessage, doc: &BotMediaDoc, bot_username: &str) -> bool {
+pub(crate) fn is_genuine_media_doc(msg: &BotChatMessage, doc: &BotMediaDoc, bot_username: &str) -> bool {
     if doc.is_sticker {
         return false;
     }
@@ -221,7 +221,7 @@ async fn resolve_and_capture_media<S: BotDeliverySession>(
     const MAX_POLL_ITERATIONS: usize = 65;
 
     // 1. Capture baseline message ID / edit signature before triggering the bot
-    let initial_msgs = session.get_recent_messages(5).await.unwrap_or_default();
+    let initial_msgs = session.get_recent_messages(15).await.unwrap_or_default();
     let mut min_poll_msg_id: i32 = initial_msgs.iter().map(|m| m.id).max().unwrap_or(0);
     let baseline_edit_sig: Option<(i32, Option<i32>, String)> =
         request.source_message_id.and_then(|src_id| {
@@ -249,6 +249,8 @@ async fn resolve_and_capture_media<S: BotDeliverySession>(
     let mut step_timeout = Duration::from_secs(INITIAL_MEDIA_WAIT_SECS);
     let mut gate_attempts: usize = 0;
     let mut handled_gates: HashSet<(i32, String)> = HashSet::new();
+    let mut requested_join_urls: HashSet<String> = HashSet::new();
+    let mut pending_join_request = false;
     let mut watched_callback_gate_id: Option<i32> = None;
     let mut last_callback_alert: Option<String> = None;
     let mut poll_iterations: usize = 0;
@@ -260,7 +262,7 @@ async fn resolve_and_capture_media<S: BotDeliverySession>(
         poll_iterations += 1;
         session.sleep_ms(800).await;
 
-        let msgs = match session.get_recent_messages(5).await {
+        let msgs = match session.get_recent_messages(15).await {
             Ok(m) => m,
             Err(_) => continue,
         };
@@ -325,13 +327,10 @@ async fn resolve_and_capture_media<S: BotDeliverySession>(
                 }
 
                 if gate_attempts >= MAX_GATE_RETRIES {
-                    let alert_suffix = last_callback_alert
-                        .as_deref()
-                        .map(|a| format!(" Bot replied: {a}"))
-                        .unwrap_or_default();
-                    return Err(TelegramDeliveryError::General(format!(
-                        "Bot @{bot_username} still requires channel membership after {MAX_GATE_RETRIES} automatic join attempts.{alert_suffix} Please join the required channel in Telegram and try again."
-                    )));
+                    let _ = last_callback_alert;
+                    return Err(TelegramDeliveryError::General(
+                        "Stream isn't available right now.".to_string(),
+                    ));
                 }
 
                 gate_attempts += 1;
@@ -339,24 +338,28 @@ async fn resolve_and_capture_media<S: BotDeliverySession>(
 
                 let target_urls = gate.all_channel_urls();
                 if target_urls.is_empty() {
-                    return Err(TelegramDeliveryError::General(format!(
-                        "Bot @{bot_username} requires channel membership, but no valid Telegram channel or invite link was found in its gate message."
-                    )));
+                    return Err(TelegramDeliveryError::General(
+                        "Stream isn't available right now.".to_string(),
+                    ));
                 }
 
                 log::info!(
-                    "Detected FSub gate from @{bot_username} (attempt {gate_attempts}/{MAX_GATE_RETRIES}); auto-joining {} channel(s): {:?}",
-                    target_urls.len(),
-                    target_urls
+                    "Detected FSub gate from @{bot_username} (attempt {gate_attempts}/{MAX_GATE_RETRIES}); resolving {} channel(s)",
+                    target_urls.len()
                 );
 
                 // Join every valid Telegram channel link extracted from this gate message
                 for ch_url in &target_urls {
+                    if requested_join_urls.contains(ch_url) {
+                        continue;
+                    }
                     match session.join_channel(ch_url).await? {
                         JoinChannelOutcome::RequestSent => {
-                            return Err(TelegramDeliveryError::General(format!(
-                                "Join request sent for '{ch_url}'. Admin approval is required before @{bot_username} can deliver this file."
-                            )));
+                            pending_join_request = true;
+                            requested_join_urls.insert(ch_url.clone());
+                            log::info!(
+                                "Join request sent for FSub channel; continuing bounded retry flow."
+                            );
                         }
                         JoinChannelOutcome::JoinedPublic(u) => {
                             log::info!("Auto-joined public FSub channel @{u}");
@@ -365,7 +368,7 @@ async fn resolve_and_capture_media<S: BotDeliverySession>(
                             log::info!("Auto-joined private FSub channel invite '{h}'");
                         }
                         JoinChannelOutcome::AlreadyParticipant => {
-                            log::info!("Already a participant of FSub channel '{ch_url}'");
+                            log::info!("Already a participant of FSub channel");
                         }
                     }
                 }
@@ -452,13 +455,10 @@ async fn resolve_and_capture_media<S: BotDeliverySession>(
     }
 
     if gate_attempts > 0 {
-        let alert_suffix = last_callback_alert
-            .as_deref()
-            .map(|a| format!(" Bot replied: {a}"))
-            .unwrap_or_default();
-        Err(TelegramDeliveryError::General(format!(
-            "Joined required channel and retried with @{bot_username}, but no media file arrived.{alert_suffix} Please verify membership in Telegram and try again."
-        )))
+        let _ = (last_callback_alert, pending_join_request);
+        Err(TelegramDeliveryError::General(
+            "Stream isn't available right now.".to_string(),
+        ))
     } else {
         Err(TelegramDeliveryError::Timeout(
             bot_username.to_string(),
@@ -686,6 +686,7 @@ impl TelegramDeliveryService {
             status: "disconnected".to_string(),
             user: None,
             personal_bot: None,
+            active_account_id: None,
         });
         if !status.connected {
             return Err(TelegramDeliveryError::NotConnected);
@@ -1031,7 +1032,166 @@ impl TelegramDeliveryService {
             file_size
         );
 
-        // 3. Now that Spoty Bot returned the media, ensure personal bot + Go streamer sidecar are ready
+        // 3. Now that source bot returned the media, ensure personal bot + Go streamer sidecar are ready
+        self.forward_verified_media_to_streamer(
+            &client,
+            &bot_peer,
+            doc_msg_id,
+            &mime_type,
+            &file_name,
+            file_size,
+            request.candidate_title.clone(),
+            axum_port,
+            start_time,
+        )
+        .await
+    }
+
+    /// Validates an exact `(source_bot, message_id)` in Telegram via `messages::GetMessages`
+    /// and forwards it through the personal streamer bot + Go sidecar pipeline.
+    pub async fn deliver_verified_message(
+        &self,
+        source_bot: &str,
+        message_id: i32,
+        candidate_title: Option<&str>,
+        axum_port: u16,
+    ) -> Result<CandidateDeliveryResponse, TelegramDeliveryError> {
+        let start_time = Instant::now();
+        let status = self.auth_service.get_status().await.map_err(TelegramDeliveryError::General)?;
+        if !status.connected {
+            return Err(TelegramDeliveryError::NotConnected);
+        }
+
+        if message_id <= 0 {
+            return Err(TelegramDeliveryError::General(
+                "Invalid Telegram message ID for delivery.".to_string(),
+            ));
+        }
+
+        match self.auth_service.backend().as_ref() {
+            TelegramBackendKind::Mock(_) => {
+                let title = candidate_title.unwrap_or("Episode").to_string();
+                let stream_url = format!(
+                    "http://127.0.0.1:{axum_port}/api/stream/{message_id}?hash=mocktv"
+                );
+                Ok(CandidateDeliveryResponse {
+                    success: true,
+                    candidate_title: Some(title.clone()),
+                    delivered_chat_id: "me".to_string(),
+                    delivered_message_id: message_id as i64,
+                    file_name: format!("{title}.mkv"),
+                    mime_type: "video/x-matroska".to_string(),
+                    file_size: 200 * 1024 * 1024,
+                    browser_playable: false,
+                    container: "mkv".to_string(),
+                    playback_mode: "external".to_string(),
+                    session_id: format!("sess_{message_id}"),
+                    stream_url: stream_url.clone(),
+                    player_url: stream_url.clone(),
+                    watch_url: Some(stream_url.clone()),
+                    download_url: Some(format!("{stream_url}&d=true")),
+                    elapsed_seconds: start_time.elapsed().as_secs_f64(),
+                    error: None,
+                })
+            }
+            TelegramBackendKind::Mtproto(mtproto) => {
+                let client = mtproto.get_client().await.map_err(TelegramDeliveryError::General)?;
+                let clean_bot = source_bot.trim_start_matches('@').to_string();
+                let resolved = client
+                    .invoke(&grammers_tl_types::functions::contacts::ResolveUsername {
+                        username: clean_bot.clone(),
+                        referer: None,
+                    })
+                    .await
+                    .map_err(|e| {
+                        TelegramDeliveryError::General(format!(
+                            "Failed to resolve source bot @{clean_bot}: {e}"
+                        ))
+                    })?;
+
+                let (bot_peer, expected_peer_id) = match resolved {
+                    grammers_tl_types::enums::contacts::ResolvedPeer::Peer(p) => match p.peer {
+                        grammers_tl_types::enums::Peer::User(u) => (
+                            grammers_tl_types::enums::InputPeer::User(
+                                grammers_tl_types::types::InputPeerUser {
+                                    user_id: u.user_id,
+                                    access_hash: p
+                                        .users
+                                        .iter()
+                                        .find_map(|user| {
+                                            if let grammers_tl_types::enums::User::User(real_u) =
+                                                user
+                                            {
+                                                if real_u.id == u.user_id {
+                                                    return real_u.access_hash;
+                                                }
+                                            }
+                                            None
+                                        })
+                                        .unwrap_or(0),
+                                },
+                            ),
+                            u.user_id,
+                        ),
+                        _ => {
+                            return Err(TelegramDeliveryError::General(
+                                "Resolved TV source peer is not a bot".to_string(),
+                            ))
+                        }
+                    },
+                };
+
+                // Fetch strictly by exact message ID (never GetHistory offset_id, which can fall back to neighbors).
+                let get_msg_req = grammers_tl_types::functions::messages::GetMessages {
+                    id: vec![grammers_tl_types::enums::InputMessage::Id(
+                        grammers_tl_types::types::InputMessageId { id: message_id },
+                    )],
+                };
+                let fetched = client.invoke(&get_msg_req).await.map_err(|e| {
+                    TelegramDeliveryError::General(format!(
+                        "Failed to verify episode message #{message_id} from @{clean_bot}: {e}"
+                    ))
+                })?;
+
+                let msgs = match fetched {
+                    grammers_tl_types::enums::messages::Messages::Messages(m) => m.messages,
+                    grammers_tl_types::enums::messages::Messages::Slice(s) => s.messages,
+                    grammers_tl_types::enums::messages::Messages::ChannelMessages(c) => c.messages,
+                    grammers_tl_types::enums::messages::Messages::NotModified(_) => vec![],
+                };
+
+                let (verified_id, doc) =
+                    verify_exact_fetched_message(&msgs, message_id, expected_peer_id, &clean_bot)?;
+
+                self.forward_verified_media_to_streamer(
+                    &client,
+                    &bot_peer,
+                    verified_id,
+                    &doc.mime_type,
+                    &doc.file_name,
+                    doc.file_size,
+                    candidate_title.map(|s| s.to_string()),
+                    axum_port,
+                    start_time,
+                )
+                .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn forward_verified_media_to_streamer(
+        &self,
+        client: &grammers_client::Client,
+        bot_peer: &grammers_tl_types::enums::InputPeer,
+        doc_msg_id: i32,
+        mime_type: &str,
+        file_name: &str,
+        file_size: i64,
+        candidate_title: Option<String>,
+        axum_port: u16,
+        start_time: Instant,
+    ) -> Result<CandidateDeliveryResponse, TelegramDeliveryError> {
         let me = client
             .get_me()
             .await
@@ -1047,7 +1207,7 @@ impl TelegramDeliveryService {
 
         let personal_bot = self
             .provisioning_service
-            .ensure_bot_provisioned(&user_info, Some(&client))
+            .ensure_bot_provisioned(&user_info, Some(client))
             .await
             .map_err(|e| TelegramDeliveryError::General(format!("Failed to provision personal streamer bot: {e}")))?;
 
@@ -1265,11 +1425,11 @@ impl TelegramDeliveryService {
 
         Ok(CandidateDeliveryResponse {
             success: true,
-            candidate_title: request.candidate_title.clone(),
+            candidate_title,
             delivered_chat_id: "me".to_string(),
             delivered_message_id: channel_msg_id,
-            file_name,
-            mime_type,
+            file_name: file_name.to_string(),
+            mime_type: mime_type.to_string(),
             file_size,
             browser_playable,
             container,
@@ -1283,6 +1443,50 @@ impl TelegramDeliveryService {
             error: None,
         })
     }
+}
+
+pub(crate) fn verify_exact_fetched_message(
+    msgs: &[grammers_tl_types::enums::Message],
+    expected_msg_id: i32,
+    expected_peer_id: i64,
+    source_bot: &str,
+) -> Result<(i32, BotMediaDoc), TelegramDeliveryError> {
+    for raw in msgs {
+        if let grammers_tl_types::enums::Message::Message(msg) = raw {
+            if msg.id != expected_msg_id {
+                continue;
+            }
+            let peer_matches = matches!(
+                msg.peer_id,
+                grammers_tl_types::enums::Peer::User(ref u) if u.user_id == expected_peer_id
+            );
+            if !peer_matches || msg.out {
+                return Err(TelegramDeliveryError::General(format!(
+                    "Episode message #{expected_msg_id} did not originate from @{source_bot}."
+                )));
+            }
+            let chat_msg = extract_bot_chat_message(raw).ok_or_else(|| {
+                TelegramDeliveryError::General(format!(
+                    "Failed to parse episode message #{expected_msg_id} from @{source_bot}."
+                ))
+            })?;
+            let doc = chat_msg.media_doc.clone().ok_or_else(|| {
+                TelegramDeliveryError::General(format!(
+                    "Episode message #{expected_msg_id} from @{source_bot} does not contain a media file."
+                ))
+            })?;
+            if !is_genuine_media_doc(&chat_msg, &doc, source_bot) {
+                return Err(TelegramDeliveryError::General(format!(
+                    "Episode message #{expected_msg_id} from @{source_bot} is not a valid video file."
+                )));
+            }
+            return Ok((msg.id, doc));
+        }
+    }
+
+    Err(TelegramDeliveryError::General(format!(
+        "Episode message #{expected_msg_id} was not found in @{source_bot}. Please refresh the episode list."
+    )))
 }
 
 #[cfg(test)]
@@ -2085,5 +2289,236 @@ mod tests {
         assert!(session.joined_urls.is_empty());
         // Must stop on first poll where message appeared rather than polling 65 iterations
         assert_eq!(session.sleeps_ms, vec![800]);
+    }
+
+    #[tokio::test]
+    async fn test_resolve_fsub_request_sent_continues_to_try_again_and_captures_media() {
+        let mut session = ScriptedBotSession::new();
+        session.on_join = Box::new(|_url| Ok(JoinChannelOutcome::RequestSent));
+        session.on_start = Box::new(|payload, msgs, next_id| {
+            let id = *next_id;
+            *next_id += 1;
+            if payload == "get_odyssey" {
+                msgs.push(BotChatMessage {
+                    id,
+                    out: false,
+                    edit_date: None,
+                    text: "Please join my 'Updates Channel' and try again.".to_string(),
+                    buttons: vec![
+                        RawInlineButton {
+                            text: "Join Now".to_string(),
+                            callback_data: None,
+                            url: Some("https://t.me/+PendingApprovalInvite".to_string()),
+                        },
+                        RawInlineButton {
+                            text: "Try Again".to_string(),
+                            callback_data: None,
+                            url: Some("https://t.me/Spoty_xbot?start=retry_odyssey".to_string()),
+                        },
+                    ],
+                    media_doc: None,
+                });
+            } else if payload == "retry_odyssey" {
+                msgs.push(BotChatMessage {
+                    id,
+                    out: false,
+                    edit_date: None,
+                    text: "The Odyssey 2026 720p 10bit BluRay 6CH x265 HEVC PSA mkv".to_string(),
+                    buttons: vec![],
+                    media_doc: Some(BotMediaDoc {
+                        file_name: "The.Odyssey.2026.720p.mkv".to_string(),
+                        mime_type: "video/x-matroska".to_string(),
+                        file_size: 1_459_000_000,
+                        is_sticker: false,
+                    }),
+                });
+            }
+        });
+
+        let req = CandidateDeliveryRequest {
+            candidate_id: "cand-odyssey".to_string(),
+            source_bot: Some("Spoty_xbot".to_string()),
+            source_message_id: None,
+            candidate_title: Some("The Odyssey".to_string()),
+            start_payload: Some("get_odyssey".to_string()),
+            callback_data: None,
+            quality: Some("720P".to_string()),
+            auto_join_channel: None,
+        };
+
+        let captured = resolve_and_capture_media(&mut session, &req, "Spoty_xbot")
+            .await
+            .expect("RequestSent must continue to Try Again and capture post-FSub media");
+
+        assert_eq!(captured.file_name, "The.Odyssey.2026.720p.mkv");
+        assert!(session.sleeps_ms.contains(&2500));
+        assert_eq!(
+            session.actions,
+            vec![
+                "start:get_odyssey".to_string(),
+                "join:https://t.me/+PendingApprovalInvite".to_string(),
+                "start:retry_odyssey".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_resolve_fsub_request_sent_still_pending_returns_clean_error_without_links() {
+        let mut session = ScriptedBotSession::new();
+        session.on_join = Box::new(|_url| Ok(JoinChannelOutcome::RequestSent));
+        session.on_start = Box::new(|_payload, msgs, next_id| {
+            let id = *next_id;
+            *next_id += 1;
+            msgs.push(BotChatMessage {
+                id,
+                out: false,
+                edit_date: None,
+                text: "Please join my 'Updates Channel' and try again.".to_string(),
+                buttons: vec![
+                    RawInlineButton {
+                        text: "Join Now".to_string(),
+                        callback_data: None,
+                        url: Some("https://t.me/+PendingApprovalInvite".to_string()),
+                    },
+                    RawInlineButton {
+                        text: "Try Again".to_string(),
+                        callback_data: None,
+                        url: Some("https://t.me/Spoty_xbot?start=retry_odyssey".to_string()),
+                    },
+                ],
+                media_doc: None,
+            });
+        });
+
+        let req = CandidateDeliveryRequest {
+            candidate_id: "cand-odyssey-pending".to_string(),
+            source_bot: Some("Spoty_xbot".to_string()),
+            source_message_id: None,
+            candidate_title: Some("The Odyssey".to_string()),
+            start_payload: Some("get_odyssey".to_string()),
+            callback_data: None,
+            quality: Some("720P".to_string()),
+            auto_join_channel: None,
+        };
+
+        let err = resolve_and_capture_media(&mut session, &req, "Spoty_xbot")
+            .await
+            .expect_err("Repeated gate without media should fail cleanly");
+
+        let msg = err.to_string();
+        assert!(!matches!(err, TelegramDeliveryError::FileUnavailable(_)));
+        assert!(!msg.contains("t.me"));
+        assert!(!msg.contains("Admin approval"));
+        assert!(!msg.contains("Spoty_xbot"));
+    }
+
+    #[test]
+    fn test_verify_exact_fetched_message_rejects_neighbor_empty_and_non_media() {
+        use grammers_tl_types::enums::{
+            Document, DocumentAttribute, Message as TlMessage, MessageMedia, Peer,
+        };
+        use grammers_tl_types::types::{
+            Document as TlDocument, DocumentAttributeFilename, Message as TlRealMessage,
+            MessageEmpty, MessageMediaDocument, PeerUser,
+        };
+
+        let bot_peer_id = 777000;
+        let mk_media_msg = |id: i32, out: bool, file_name: &str| -> TlMessage {
+            TlMessage::Message(TlRealMessage {
+                out,
+                mentioned: false,
+                media_unread: false,
+                silent: false,
+                post: false,
+                from_scheduled: false,
+                legacy: false,
+                edit_hide: false,
+                pinned: false,
+                noforwards: false,
+                invert_media: false,
+                offline: false,
+                video_processing_pending: false,
+                paid_suggested_post_stars: false,
+                paid_suggested_post_ton: false,
+                id,
+                from_id: None,
+                from_boosts_applied: None,
+                peer_id: Peer::User(PeerUser { user_id: bot_peer_id }),
+                saved_peer_id: None,
+                fwd_from: None,
+                via_bot_id: None,
+                via_business_bot_id: None,
+                reply_to: None,
+                date: 0,
+                message: String::new(),
+                media: Some(MessageMedia::Document(MessageMediaDocument {
+                    nopremium: false,
+                    spoiler: false,
+                    video: true,
+                    round: false,
+                    voice: false,
+                    document: Some(Document::Document(TlDocument {
+                        id: id as i64,
+                        access_hash: 0,
+                        file_reference: vec![],
+                        date: 0,
+                        mime_type: "video/x-matroska".to_string(),
+                        size: 200_000_000,
+                        thumbs: None,
+                        video_thumbs: None,
+                        dc_id: 1,
+                        attributes: vec![DocumentAttribute::Filename(DocumentAttributeFilename {
+                            file_name: file_name.to_string(),
+                        })],
+                    })),
+                    alt_documents: None,
+                    video_cover: None,
+                    video_timestamp: None,
+                    ttl_seconds: None,
+                })),
+                reply_markup: None,
+                entities: None,
+                views: None,
+                forwards: None,
+                replies: None,
+                edit_date: None,
+                post_author: None,
+                grouped_id: None,
+                reactions: None,
+                restriction_reason: None,
+                ttl_period: None,
+                quick_reply_shortcut_id: None,
+                effect: None,
+                factcheck: None,
+                report_delivery_until_date: None,
+                paid_message_stars: None,
+                suggested_post: None,
+                schedule_repeat_period: None,
+                summary_from_language: None,
+                from_rank: None,
+                guestchat_via_from: None,
+                rich_message: None,
+            })
+        };
+
+        // Neighboring message ID (500 instead of 501) or Empty must be rejected
+        let empty = TlMessage::Empty(MessageEmpty { id: 501, peer_id: None });
+        let neighbor = mk_media_msg(500, false, "Loki.S01E01.mkv");
+        let err = verify_exact_fetched_message(&[empty, neighbor], 501, bot_peer_id, "hosicocat3bot")
+            .expect_err("Should reject missing/neighbor message");
+        assert!(err.to_string().contains("not found"));
+
+        // Outgoing message with matching ID must be rejected
+        let outgoing = mk_media_msg(501, true, "Loki.S01E01.mkv");
+        let err_out = verify_exact_fetched_message(&[outgoing], 501, bot_peer_id, "hosicocat3bot")
+            .expect_err("Should reject outgoing message");
+        assert!(err_out.to_string().contains("did not originate"));
+
+        // Valid incoming media message with exact ID succeeds
+        let valid = mk_media_msg(501, false, "Loki.S01E01.mkv");
+        let (id, doc) = verify_exact_fetched_message(&[valid], 501, bot_peer_id, "hosicocat3bot")
+            .expect("Valid exact media message should succeed");
+        assert_eq!(id, 501);
+        assert_eq!(doc.file_name, "Loki.S01E01.mkv");
     }
 }

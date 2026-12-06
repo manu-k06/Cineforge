@@ -5,11 +5,6 @@
 import { supabase, isSupabaseConfigured } from './supabase.js'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 
-let API_BASE = (import.meta?.env?.VITE_API_BASE_URL || '').replace(/\/$/, '')
-let _lastResolvedTime = 0
-let _resolvePromise = null
-let _desktopBackendInfo = null
-
 /**
  * Checks whether the application is running inside the Tauri desktop shell.
  */
@@ -17,6 +12,11 @@ export function isDesktopApp() {
   if (typeof window === 'undefined') return false
   return Boolean(isTauri() || window.isTauri || window.__TAURI_INTERNALS__)
 }
+
+let API_BASE = isDesktopApp() ? '' : (import.meta?.env?.VITE_API_BASE_URL || '').replace(/\/$/, '')
+let _lastResolvedTime = 0
+let _resolvePromise = null
+let _desktopBackendInfo = null
 
 /**
  * Resolves the active API base URL.
@@ -181,6 +181,81 @@ export async function searchMovies(query, page = 1, useAi = true) {
   throw error
 }
 
+export async function searchTvShow(query, year = null, mediaType = 'tv') {
+  await resolveApiBase()
+  if (!API_BASE) {
+    throw new Error('TV search is unavailable while the local Cineforge service is offline.')
+  }
+  const params = new URLSearchParams({ q: query })
+  if (year) {
+    const parsedYear = parseInt(String(year).slice(0, 4), 10)
+    if (!Number.isNaN(parsedYear)) params.set('year', String(parsedYear))
+  }
+  if (mediaType) params.set('type', mediaType)
+  const response = await fetch(`${API_BASE}/api/tv/search?${params.toString()}`)
+  if (response.ok) {
+    return await response.json()
+  }
+  const errJson = await response.json().catch(() => ({}))
+  throw new Error(errJson.detail || `TV search failed (HTTP ${response.status})`)
+}
+
+export async function advanceTvStep(tvSessionId, stepMessageId, callbackData) {
+  await resolveApiBase()
+  if (!API_BASE) {
+    throw new Error('Local Cineforge service is offline.')
+  }
+  const response = await fetch(`${API_BASE}/api/tv/step`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      tv_session_id: tvSessionId,
+      step_message_id: stepMessageId,
+      callback_data: callbackData,
+    }),
+  })
+  if (response.ok) {
+    return await response.json()
+  }
+  const errJson = await response.json().catch(() => ({}))
+  throw new Error(errJson.detail || `TV step failed (HTTP ${response.status})`)
+}
+
+export async function pollTvEpisodes(tvSessionId) {
+  await resolveApiBase()
+  if (!API_BASE) {
+    throw new Error('Local Cineforge service is offline.')
+  }
+  const response = await fetch(
+    `${API_BASE}/api/tv/episodes?session_id=${encodeURIComponent(tvSessionId)}`
+  )
+  if (response.ok) {
+    return await response.json()
+  }
+  const errJson = await response.json().catch(() => ({}))
+  throw new Error(errJson.detail || `Episode polling failed (HTTP ${response.status})`)
+}
+
+export async function deliverTvEpisode(tvSessionId, candidateId) {
+  await resolveApiBase()
+  if (!API_BASE) {
+    throw new Error('Local Cineforge service is offline.')
+  }
+  const response = await fetch(`${API_BASE}/api/tv/deliver`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      tv_session_id: tvSessionId,
+      candidate_id: candidateId,
+    }),
+  })
+  if (response.ok) {
+    return await response.json()
+  }
+  const errJson = await response.json().catch(() => ({}))
+  throw new Error(errJson.detail || `TV episode delivery failed (HTTP ${response.status})`)
+}
+
 export async function searchTmdbTitles(query, mediaType = 'all', page = 1) {
   const trimmed = (query || '').trim()
   if (!trimmed) {
@@ -195,6 +270,38 @@ export async function searchTmdbTitles(query, mediaType = 'all', page = 1) {
       throw new Error('Local Cineforge service is unavailable. Please try again.')
     }
     const url = `${API_BASE}/api/metadata/search?q=${encodeURIComponent(trimmed)}&type=${encodeURIComponent(normalizedType)}&page=${page}`
+    const response = await fetch(url)
+    if (!response.ok) {
+      const errJson = await response.json().catch(() => ({}))
+      throw new Error(errJson.detail || `Title search failed (HTTP ${response.status})`)
+    }
+    const data = await response.json()
+    const results = (data.results || []).map((m) => ({
+      ...m,
+      poster_url: m.poster_url ? getOptimizedImageUrl(m.poster_url, 'w500') : null,
+      backdrop_url: m.backdrop_url ? getOptimizedImageUrl(m.backdrop_url, 'w1280') : null,
+    }))
+    return {
+      ...data,
+      results,
+    }
+  })
+}
+
+export async function searchCatalogTitles(query, mediaType = 'all', page = 1) {
+  const trimmed = (query || '').trim()
+  if (!trimmed) {
+    return { query: '', results: [], page: 1, total_pages: 1, source: 'cinemeta' }
+  }
+  const normalizedType = mediaType === 'movie' || mediaType === 'tv' ? mediaType : 'all'
+  const cacheKey = `catalog_title_search:${trimmed.toLowerCase()}:${normalizedType}:${page}`
+
+  return coalesceMetadataRequest(cacheKey, 5 * 60 * 1000, async () => {
+    await resolveApiBase()
+    if (!API_BASE) {
+      throw new Error('Local Cineforge service is unavailable. Please try again.')
+    }
+    const url = `${API_BASE}/api/metadata/catalog/search?q=${encodeURIComponent(trimmed)}&type=${encodeURIComponent(normalizedType)}&page=${page}`
     const response = await fetch(url)
     if (!response.ok) {
       const errJson = await response.json().catch(() => ({}))
@@ -473,6 +580,121 @@ export async function getMovieMetadata(title, year = null) {
     }
 
     throw new Error(`Failed to fetch metadata for ${title}`)
+  })
+}
+
+export async function getTitleDetailsMetadata(titleObj) {
+  const title = (titleObj?.title || '').trim()
+  const imdbId = (titleObj?.imdb_id || '').trim()
+  const tmdbId = titleObj?.tmdb_id || null
+  const mediaType = titleObj?.media_type === 'tv' ? 'tv' : 'movie'
+  const year = titleObj?.year ? parseInt(String(titleObj.year).slice(0, 4), 10) : null
+
+  const key = `details:${mediaType}:${imdbId || tmdbId || title.toLowerCase()}:${year || ''}`
+  return coalesceMetadataRequest(key, 10 * 60 * 1000, async () => {
+    await resolveApiBase()
+    if (API_BASE) {
+      try {
+        const params = new URLSearchParams()
+        if (imdbId) params.set('imdb_id', imdbId)
+        if (tmdbId) params.set('tmdb_id', String(tmdbId))
+        params.set('type', mediaType)
+        if (title) params.set('title', title)
+        if (year && !Number.isNaN(year)) params.set('year', String(year))
+
+        const response = await fetch(`${API_BASE}/api/metadata/details?${params.toString()}`)
+        if (response.ok) {
+          const data = await response.json()
+          if (data.poster_url) data.poster_url = getOptimizedImageUrl(data.poster_url, 'w500')
+          if (data.backdrop_url) data.backdrop_url = getOptimizedImageUrl(data.backdrop_url, 'w1280')
+          return data
+        }
+      } catch {
+        // Fall through to TMDb metadata helper
+      }
+    }
+
+    if (title) {
+      return getMovieMetadata(title, year && !Number.isNaN(year) ? year : null)
+    }
+    throw new Error('Failed to fetch title details metadata')
+  })
+}
+
+export async function getCatalog(mediaType = 'movie', catalog = 'top', page = 1, genre = null) {
+  const normType = mediaType === 'tv' || mediaType === 'series' ? 'tv' : 'movie'
+  const normCatalog = catalog === 'year' || catalog === 'imdbRating' ? catalog : 'top'
+  const normGenre = typeof genre === 'string' && genre.trim() ? genre.trim() : null
+  const key = `catalog:${normType}:${normCatalog}:${normGenre || 'all'}:${page}`
+
+  return coalesceMetadataRequest(key, 5 * 60 * 1000, async () => {
+    try {
+      await resolveApiBase()
+      if (API_BASE) {
+        const controller = new AbortController()
+        const timeoutId = setTimeout(() => controller.abort(), 7000)
+        const genreParam = normGenre ? `&genre=${encodeURIComponent(normGenre)}` : ''
+        const response = await fetch(
+          `${API_BASE}/api/metadata/catalog?type=${normType}&catalog=${normCatalog}&page=${page}${genreParam}`,
+          { signal: controller.signal }
+        )
+        clearTimeout(timeoutId)
+        if (response.ok) {
+          const data = await response.json()
+          if (Array.isArray(data.results)) {
+            data.results = data.results.map((m) => ({
+              ...m,
+              media_type: m.media_type || normType,
+              poster_url: m.poster_url ? getOptimizedImageUrl(m.poster_url, 'w500') : null,
+              backdrop_url: m.backdrop_url ? getOptimizedImageUrl(m.backdrop_url, 'w1280') : null,
+            }))
+          }
+          return data
+        }
+      }
+    } catch {
+      // Fall through to direct TMDb fallback
+    }
+
+    if (TMDB_API_KEY) {
+      try {
+        const endpoint =
+          normType === 'tv'
+            ? normCatalog === 'year'
+              ? '/trending/tv/week'
+              : normCatalog === 'imdbRating'
+                ? '/tv/top_rated'
+                : '/tv/popular'
+            : normCatalog === 'year'
+              ? '/trending/movie/week'
+              : normCatalog === 'imdbRating'
+                ? '/movie/top_rated'
+                : '/movie/popular'
+        const res = await fetch(
+          `${TMDB_BASE_URL}${endpoint}?api_key=${TMDB_API_KEY}&page=${page}`
+        )
+        if (res.ok) {
+          const data = await res.json()
+          const currentPage = data.page || page
+          const totalPages = data.total_pages || 1
+          const results = (data.results || [])
+            .filter((m) => m.poster_path)
+            .map((m) => ({ ...mapTmdbMovie(m), media_type: normType }))
+          const hasMore = results.length > 0 && currentPage < totalPages
+          return {
+            page: currentPage,
+            total_pages: totalPages,
+            has_more: hasMore,
+            next_page: hasMore ? currentPage + 1 : null,
+            results,
+          }
+        }
+      } catch (err) {
+        console.warn(`Direct TMDb catalog fallback failed for ${normType}/${normCatalog}:`, err)
+      }
+    }
+
+    return { page, total_pages: 1, has_more: false, next_page: null, results: [], failed: true }
   })
 }
 
@@ -959,7 +1181,7 @@ export async function submitTelegramPassword(password) {
   return await res.json()
 }
 
-export async function disconnectTelegram() {
+export async function disconnectTelegram({ accountId = null, removeAll = false } = {}) {
   const base = await resolveApiBase()
   if (!base) {
     return { status: 'disconnected', message: 'Disconnected' }
@@ -967,6 +1189,7 @@ export async function disconnectTelegram() {
   const res = await fetch(`${base}/api/telegram/auth/disconnect`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ account_id: accountId, remove_all: removeAll }),
     signal: AbortSignal.timeout(10000),
   })
   if (!res.ok) {
@@ -974,6 +1197,70 @@ export async function disconnectTelegram() {
     throw new Error(errData.message || `Failed to disconnect: HTTP ${res.status}`)
   }
   return await res.json()
+}
+
+export async function getTelegramAccounts() {
+  const base = await resolveApiBase()
+  if (!base) {
+    return { owner_id: 'guest', active_account_id: null, accounts: [] }
+  }
+  const res = await fetch(`${base}/api/telegram/auth/accounts`, {
+    method: 'GET',
+    signal: AbortSignal.timeout(6000),
+  })
+  if (!res.ok) {
+    throw new Error(`Failed to load Telegram accounts: HTTP ${res.status}`)
+  }
+  return await res.json()
+}
+
+export async function switchTelegramAccount(accountId) {
+  const base = await resolveApiBase()
+  if (!base) throw new Error('Cineforge local backend is offline.')
+  const res = await fetch(`${base}/api/telegram/auth/accounts/switch`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ account_id: accountId }),
+    signal: AbortSignal.timeout(12000),
+  })
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}))
+    throw new Error(errData.message || `Failed to switch Telegram account: HTTP ${res.status}`)
+  }
+  return await res.json()
+}
+
+export async function reconnectTelegramAccount(accountId) {
+  const base = await resolveApiBase()
+  if (!base) throw new Error('Cineforge local backend is offline.')
+  const res = await fetch(`${base}/api/telegram/auth/accounts/reconnect`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ account_id: accountId }),
+    signal: AbortSignal.timeout(12000),
+  })
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}))
+    throw new Error(errData.message || `Failed to reconnect Telegram account: HTTP ${res.status}`)
+  }
+  return await res.json()
+}
+
+export async function setTelegramOwner(ownerId) {
+  const base = await resolveApiBase()
+  if (!base) return null
+  try {
+    const res = await fetch(`${base}/api/telegram/auth/owner`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ owner_id: ownerId || null }),
+      signal: AbortSignal.timeout(8000),
+    })
+    if (!res.ok) return null
+    return await res.json()
+  } catch {
+    return null
+  }
 }
 
 

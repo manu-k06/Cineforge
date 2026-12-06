@@ -162,6 +162,7 @@ impl TmdbService {
         MovieMetadata {
             tmdb_id: None,
             imdb_id: None,
+            media_type: None,
             title: clean_title.clone(),
             original_title: Some(clean_title.clone()),
             overview: Some(format!(
@@ -176,6 +177,7 @@ impl TmdbService {
             genres: vec![],
             poster_url: None,
             backdrop_url: None,
+            logo_url: None,
             trailer_key: None,
             directors: vec![],
             cast: vec![],
@@ -371,6 +373,7 @@ impl TmdbService {
                         let tv_meta = MovieMetadata {
                             tmdb_id: top_tv.get("id").and_then(|id| id.as_i64()),
                             imdb_id: None,
+                            media_type: Some("tv".to_string()),
                             title: title_str.clone(),
                             original_title: top_tv.get("original_name").and_then(|n| n.as_str()).map(|s| s.to_string()),
                             overview: top_tv.get("overview").and_then(|o| o.as_str()).map(|s| s.to_string()),
@@ -382,6 +385,7 @@ impl TmdbService {
                             genres: vec![],
                             poster_url: format_image_url(poster_p, "w500"),
                             backdrop_url: format_image_url(backdrop_p, "w1280"),
+                            logo_url: None,
                             trailer_key: None,
                             directors: vec![],
                             cast: vec![],
@@ -552,6 +556,7 @@ impl TmdbService {
         MovieMetadata {
             tmdb_id,
             imdb_id,
+            media_type: Some("movie".to_string()),
             title,
             original_title,
             overview,
@@ -563,6 +568,7 @@ impl TmdbService {
             genres,
             poster_url,
             backdrop_url,
+            logo_url: None,
             trailer_key,
             directors,
             cast: cast_list,
@@ -656,25 +662,11 @@ impl TmdbService {
         }
 
         if !self.is_configured() {
-            // Return curated fallback list of released cinema matching Python backend
-            let samples = [
-                ("Inception", 2010),
-                ("Interstellar", 2014),
-                ("Dune: Part Two", 2024),
-                ("The Dark Knight", 2008),
-                ("Avengers: Endgame", 2019),
-            ];
-            let results: Vec<MovieMetadata> = samples
-                .iter()
-                .map(|(t, y)| self.create_fallback_metadata(t, Some(*y)))
-                .collect();
-
-            let res = TrendingMoviesResponse {
-                page: 1,
+            return TrendingMoviesResponse {
+                page,
                 total_pages: 1,
-                results,
+                results: vec![],
             };
-            return res;
         }
 
         let ott_cutoff = get_today_iso();
@@ -687,27 +679,7 @@ impl TmdbService {
             ("page", page.to_string()),
         ];
 
-        let res = self.fetch_movie_list("/discover/movie", params, &cache_key, 100).await;
-        if res.results.is_empty() {
-            let samples = [
-                ("Inception", 2010),
-                ("Interstellar", 2014),
-                ("Dune: Part Two", 2024),
-                ("The Dark Knight", 2008),
-                ("Avengers: Endgame", 2019),
-            ];
-            let results: Vec<MovieMetadata> = samples
-                .iter()
-                .map(|(t, y)| self.create_fallback_metadata(t, Some(*y)))
-                .collect();
-
-            return TrendingMoviesResponse {
-                page: 1,
-                total_pages: 1,
-                results,
-            };
-        }
-        res
+        self.fetch_movie_list("/discover/movie", params, &cache_key, 100).await
     }
 
     pub async fn get_popular_movies(&self, page: i64) -> TrendingMoviesResponse {
@@ -751,6 +723,129 @@ impl TmdbService {
         ];
         let cache_key = format!("discover_released:{}:{}", language, page);
         self.fetch_movie_list("/discover/movie", params, &cache_key, 25).await
+    }
+
+    pub async fn get_popular_tv(&self, page: i64) -> TrendingMoviesResponse {
+        let params = vec![
+            ("include_adult", "false".to_string()),
+            ("page", page.to_string()),
+        ];
+        let cache_key = format!("tv_popular:{}", page);
+        self.fetch_tv_list("/tv/popular", params, &cache_key).await
+    }
+
+    pub async fn get_trending_tv(&self, window: &str, page: i64) -> TrendingMoviesResponse {
+        let w = if window == "day" { "day" } else { "week" };
+        let endpoint = format!("/trending/tv/{w}");
+        let params = vec![("page", page.to_string())];
+        let cache_key = format!("tv_trending:{}:{}", w, page);
+        self.fetch_tv_list(&endpoint, params, &cache_key).await
+    }
+
+    pub async fn get_top_rated_tv(&self, page: i64) -> TrendingMoviesResponse {
+        let params = vec![
+            ("include_adult", "false".to_string()),
+            ("page", page.to_string()),
+        ];
+        let cache_key = format!("tv_top_rated:{}", page);
+        self.fetch_tv_list("/tv/top_rated", params, &cache_key).await
+    }
+
+    async fn fetch_tv_list(
+        &self,
+        endpoint: &str,
+        extra_params: Vec<(&str, String)>,
+        cache_key: &str,
+    ) -> TrendingMoviesResponse {
+        let now = now_secs();
+        {
+            let cache = self.trending_cache.read().await;
+            if let Some((timestamp, cached_res)) = cache.get(cache_key) {
+                if now - timestamp < TRENDING_CACHE_TTL_SECS {
+                    return cached_res.clone();
+                }
+            }
+        }
+
+        if !self.is_configured() {
+            return TrendingMoviesResponse {
+                page: 1,
+                total_pages: 1,
+                results: vec![],
+            };
+        }
+
+        if let Some(data) = self.fetch_upstream_json(endpoint, extra_params).await {
+            if let Some(raw_results) = data.get("results").and_then(|r| r.as_array()) {
+                let parsed: Vec<MovieMetadata> = raw_results
+                    .iter()
+                    .filter_map(|item| {
+                        let poster_p = item.get("poster_path").and_then(|p| p.as_str())?;
+                        let backdrop_p = item.get("backdrop_path").and_then(|p| p.as_str());
+                        let title = item.get("name").and_then(|n| n.as_str())?.trim().to_string();
+                        if title.is_empty() {
+                            return None;
+                        }
+                        let first_air = item
+                            .get("first_air_date")
+                            .and_then(|d| d.as_str())
+                            .unwrap_or("");
+                        let year = if first_air.len() >= 4 {
+                            Some(first_air[..4].to_string())
+                        } else {
+                            None
+                        };
+                        Some(MovieMetadata {
+                            tmdb_id: item.get("id").and_then(|v| v.as_i64()),
+                            imdb_id: None,
+                            media_type: Some("tv".to_string()),
+                            title,
+                            original_title: item
+                                .get("original_name")
+                                .and_then(|n| n.as_str())
+                                .map(|s| s.to_string()),
+                            overview: item
+                                .get("overview")
+                                .and_then(|o| o.as_str())
+                                .map(|s| s.to_string()),
+                            release_date: Some(first_air.to_string()),
+                            year,
+                            rating: item
+                                .get("vote_average")
+                                .and_then(|v| v.as_f64())
+                                .map(|r| (r * 10.0).round() / 10.0),
+                            vote_count: item.get("vote_count").and_then(|v| v.as_i64()),
+                            runtime: None,
+                            genres: vec![],
+                            poster_url: format_image_url(Some(poster_p), "w500"),
+                            backdrop_url: format_image_url(backdrop_p, "w1280"),
+                            logo_url: None,
+                            trailer_key: None,
+                            directors: vec![],
+                            cast: vec![],
+                            source: "tmdb".to_string(),
+                        })
+                    })
+                    .collect();
+
+                let page = data.get("page").and_then(|p| p.as_i64()).unwrap_or(1);
+                let total_pages = data.get("total_pages").and_then(|p| p.as_i64()).unwrap_or(1);
+                let response = TrendingMoviesResponse {
+                    page,
+                    total_pages,
+                    results: parsed,
+                };
+                let mut cache = self.trending_cache.write().await;
+                cache.insert(cache_key.to_string(), (now, response.clone()));
+                return response;
+            }
+        }
+
+        TrendingMoviesResponse {
+            page: 1,
+            total_pages: 1,
+            results: vec![],
+        }
     }
 
     async fn fetch_upstream_json_checked(
@@ -1023,6 +1118,87 @@ impl TmdbService {
             total_pages,
         })
     }
+
+    /// Best-effort fetch of cast photos and character names by TMDb ID.
+    /// Returns an empty list if TMDb is unconfigured or the request fails.
+    pub async fn get_credits_by_tmdb_id(&self, tmdb_id: i64, media_type: &str) -> Vec<CastMember> {
+        if !self.is_configured() || tmdb_id <= 0 {
+            return Vec::new();
+        }
+        let kind = if media_type.eq_ignore_ascii_case("tv") || media_type.eq_ignore_ascii_case("series") {
+            "tv"
+        } else {
+            "movie"
+        };
+        let path = format!("/{}/{}/credits", kind, tmdb_id);
+        let Some(data) = self.fetch_upstream_json(&path, vec![]).await else {
+            return Vec::new();
+        };
+
+        data.get("cast")
+            .and_then(|c| c.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .take(12)
+                    .filter_map(|c| {
+                        let name = c.get("name").and_then(|v| v.as_str())?.trim().to_string();
+                        if name.is_empty() {
+                            return None;
+                        }
+                        let character = c
+                            .get("character")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let profile_path = c
+                            .get("profile_path")
+                            .and_then(|p| p.as_str())
+                            .map(|s| s.to_string());
+                        let profile_url = format_image_url(profile_path.as_deref(), "w185");
+                        Some(CastMember {
+                            name,
+                            character,
+                            profile_path,
+                            profile_url,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Enriches Cinemeta cast names with TMDb profile photos and character names.
+    /// Always retains Cinemeta cast names if TMDb enrichment has no match.
+    pub fn merge_cast_photos(
+        cinemeta_cast: Vec<CastMember>,
+        tmdb_cast: &[CastMember],
+    ) -> Vec<CastMember> {
+        if tmdb_cast.is_empty() {
+            return cinemeta_cast;
+        }
+        let by_name: HashMap<String, &CastMember> = tmdb_cast
+            .iter()
+            .map(|c| (c.name.trim().to_lowercase(), c))
+            .collect();
+
+        cinemeta_cast
+            .into_iter()
+            .map(|mut member| {
+                if let Some(hit) = by_name.get(&member.name.trim().to_lowercase()) {
+                    if member.character.is_empty() && !hit.character.is_empty() {
+                        member.character = hit.character.clone();
+                    }
+                    if member.profile_path.is_none() {
+                        member.profile_path = hit.profile_path.clone();
+                    }
+                    if member.profile_url.is_none() {
+                        member.profile_url = hit.profile_url.clone();
+                    }
+                }
+                member
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -1098,5 +1274,46 @@ mod tests {
         assert!(parsed.iter().any(|m| m.tmdb_id == 438631 && m.year.as_deref() == Some("2021") && m.media_type == "movie"));
         assert!(parsed.iter().any(|m| m.tmdb_id == 693134 && m.title == "Dune: Part Two" && m.media_type == "movie"));
         assert!(parsed.iter().any(|m| m.tmdb_id == 90228 && m.title == "Dune: Prophecy" && m.media_type == "tv" && m.year.as_deref() == Some("2024")));
+    }
+
+    #[test]
+    fn test_merge_cast_photos_retains_cinemeta_names_on_empty_or_partial_tmdb() {
+        let cinemeta_cast = vec![
+            CastMember {
+                name: "Matthew McConaughey".to_string(),
+                character: String::new(),
+                profile_path: None,
+                profile_url: None,
+            },
+            CastMember {
+                name: "Jessica Chastain".to_string(),
+                character: String::new(),
+                profile_path: None,
+                profile_url: None,
+            },
+        ];
+
+        // Empty TMDb credits retains all Cinemeta names
+        let unchanged = TmdbService::merge_cast_photos(cinemeta_cast.clone(), &[]);
+        assert_eq!(unchanged.len(), 2);
+        assert_eq!(unchanged[0].name, "Matthew McConaughey");
+        assert_eq!(unchanged[0].profile_url, None);
+
+        // Partial TMDb credits enriches matching actor and retains others
+        let tmdb_cast = vec![CastMember {
+            name: "Matthew McConaughey".to_string(),
+            character: "Cooper".to_string(),
+            profile_path: Some("/cooper.jpg".to_string()),
+            profile_url: Some("https://image.tmdb.org/t/p/w185/cooper.jpg".to_string()),
+        }];
+        let merged = TmdbService::merge_cast_photos(cinemeta_cast, &tmdb_cast);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].character, "Cooper");
+        assert_eq!(
+            merged[0].profile_url.as_deref(),
+            Some("https://image.tmdb.org/t/p/w185/cooper.jpg")
+        );
+        assert_eq!(merged[1].name, "Jessica Chastain");
+        assert_eq!(merged[1].profile_url, None);
     }
 }

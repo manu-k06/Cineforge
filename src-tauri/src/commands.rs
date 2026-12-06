@@ -26,6 +26,8 @@ pub fn vlc_set_bounds(
     width: i32,
     height: i32,
     visible: bool,
+    clip_top: Option<i32>,
+    clip_bottom: Option<i32>,
 ) -> Result<(), String> {
     get_vlc(&state)?.send(VlcCommand::SetBounds {
         x,
@@ -33,6 +35,8 @@ pub fn vlc_set_bounds(
         width,
         height,
         visible,
+        clip_top: clip_top.unwrap_or(0),
+        clip_bottom: clip_bottom.unwrap_or(height),
     })
 }
 
@@ -104,12 +108,35 @@ pub fn vlc_set_subtitle_delay(state: State<'_, VlcState>, delay_ms: i64) -> Resu
     get_vlc(&state)?.send(VlcCommand::SetSubtitleDelay { delay_ms })
 }
 
+#[tauri::command]
+pub fn vlc_set_display_mode(
+    state: State<'_, VlcState>,
+    mode: String,
+    viewport_width: i32,
+    viewport_height: i32,
+) -> Result<(), String> {
+    get_vlc(&state)?.send(VlcCommand::SetDisplayMode {
+        mode,
+        viewport_width,
+        viewport_height,
+    })
+}
+
 #[cfg(not(test))]
 #[tauri::command]
 pub fn vlc_set_fullscreen(window: tauri::WebviewWindow, fullscreen: bool) -> Result<bool, String> {
     window
         .set_fullscreen(fullscreen)
         .map_err(|e| format!("Failed to toggle fullscreen: {e}"))?;
+    #[cfg(target_os = "windows")]
+    if let Ok(hwnd) = window.hwnd() {
+        unsafe {
+            crate::services::vlc_player::win_host::ensure_behind_webview(
+                hwnd.0 as windows_sys::Win32::Foundation::HWND,
+                std::ptr::null_mut(),
+            );
+        }
+    }
     window
         .is_fullscreen()
         .map_err(|e| format!("Failed to read fullscreen state: {e}"))

@@ -1,37 +1,213 @@
-import React, { useState, useEffect, useRef } from 'react'
+import React, { useState, useEffect, useRef, useMemo } from 'react'
 import { useNavigate, useLocation, useSearchParams } from 'react-router-dom'
 import Navbar from './components/Navbar'
 import HeroBanner from './components/HeroBanner'
 import SearchBar from './components/SearchBar'
 import SearchModal from './components/SearchModal'
+import './stremio-ui/stremio-theme.css'
 import MovieGrid from './components/MovieGrid'
-import VersionPickerModal from './components/VersionPickerModal'
-import DeliveryModal from './components/DeliveryModal'
+import ExploreCatalogPage from './components/ExploreCatalogPage'
+import MaintenanceBanner from './components/MaintenanceBanner'
+import { ForcedUpdateScreen, OptionalUpdateBanner } from './components/UpdatePrompt'
+import { fetchCloudBootstrap, sendCloudHeartbeat } from './services/cloudApi'
+import { evaluateUpdatePolicy } from './utils/semver'
+import { getVersion } from '@tauri-apps/api/app'
+import { EXPLORE_CATALOGS, createHomeDedupeTracker } from './utils/catalogs'
+import SearchBarModal from './stremio-ui/SearchBar/SearchBarModal'
+import SearchResults from './stremio-ui/Search/SearchResults'
+import Details from './stremio-ui/Details/Details'
 import WatchPage from './components/WatchPage'
 import AuthModal from './components/AuthModal'
+import TelegramGateModal from './components/TelegramGateModal'
+import AccountCenterModal from './components/AccountCenterModal'
 import ContinueWatchingRail from './components/ContinueWatchingRail'
 import MovieCard from './components/MovieCard'
 import Footer from './components/Footer'
 import { Bookmark, History, ArrowLeft, Loader2, AlertCircle } from 'lucide-react'
 import { useAuth } from './context/AuthContext'
 import { useWatchHistory } from './context/WatchHistoryContext'
-import { searchMovies, selectCandidate, deliverCandidate, getBackendHealth, getTrendingMovies, getPopularMovies, resolveApiBase } from './services/api'
-import { parseMovieMetadata, titleToSlug, slugToQuery, isOttReleased } from './utils/helpers'
+import {
+  searchMovies,
+  searchTvShow,
+  advanceTvStep,
+  pollTvEpisodes,
+  deliverTvEpisode,
+  searchCatalogTitles,
+  getTitleDetailsMetadata,
+  selectCandidate,
+  deliverCandidate,
+  getBackendHealth,
+  getCatalog,
+  getTelegramAuthStatus,
+  resolveApiBase,
+} from './services/api'
+import {
+  parseMovieMetadata,
+  titleToSlug,
+  slugToQuery,
+  isOttReleased,
+  filterMatchingCandidates,
+  sanitizeStreamsError,
+  sanitizeStreamsWarning,
+} from './utils/helpers'
+
+class WatchErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props)
+    this.state = { hasError: false, errorMessage: '' }
+  }
+
+  static getDerivedStateFromError(error) {
+    return {
+      hasError: true,
+      errorMessage: error?.message || 'An unexpected error occurred while rendering the player.',
+    }
+  }
+
+  componentDidCatch(error, info) {
+    console.error('WatchPage render error:', error, info)
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="stream-resolving-container">
+          <div className="watch-nav-header" style={{ position: 'relative', zIndex: 1 }}>
+            <button
+              className="btn btn-secondary btn-back-ott"
+              onClick={() => {
+                this.setState({ hasError: false, errorMessage: '' })
+                this.props.onBack?.()
+              }}
+            >
+              <ArrowLeft size={18} />
+              <span>Back to Browse</span>
+            </button>
+          </div>
+          <div className="stream-resolving-card">
+            <AlertCircle size={42} className="text-red mb-2" />
+            <h2>Unable to Open Player</h2>
+            <p className="text-muted" style={{ marginTop: 8, marginBottom: 18 }}>
+              {this.state.errorMessage}
+            </p>
+            <button
+              className="btn btn-primary"
+              onClick={() => {
+                this.setState({ hasError: false, errorMessage: '' })
+                this.props.onBack?.()
+              }}
+            >
+              <ArrowLeft size={16} />
+              <span>Back to Browse</span>
+            </button>
+          </div>
+        </div>
+      )
+    }
+
+    return this.props.children
+  }
+}
 
 export default function App() {
   const navigate = useNavigate()
   const location = useLocation()
   const [searchParams] = useSearchParams()
 
-  const { isAuthModalOpen, closeAuthModal, openAuthModal } = useAuth()
+  const { user, loading: authLoading, isAuthModalOpen, closeAuthModal, openAuthModal } = useAuth()
   const { continueWatchingList, removeFromHistory, watchlist, watchHistory } = useWatchHistory()
-  const [currentView, setCurrentView] = useState('browse') // 'browse' | 'watch'
+
+  const homeWatchlistItems = useMemo(() => {
+    if (!watchlist.length) return []
+    const tracker = createHomeDedupeTracker(continueWatchingList)
+    const unique = []
+    for (const item of watchlist) {
+      if (tracker.isDuplicate(item)) continue
+      tracker.claim(item)
+      unique.push(item)
+    }
+    return unique
+  }, [continueWatchingList, watchlist])
+
+  const homePriorityItems = useMemo(
+    () => [...continueWatchingList, ...homeWatchlistItems],
+    [continueWatchingList, homeWatchlistItems]
+  )
+  const [currentView, setCurrentView] = useState('browse') // 'browse' | 'search' | 'details' | 'watch'
   const [activeTab, setActiveTab] = useState('home')
+  const [activeCatalogCategory, setActiveCatalogCategory] = useState(null)
   const [isBackendOnline, setIsBackendOnline] = useState(true)
+  const [appVersion, setAppVersion] = useState(null)
+  const [cloudBootstrap, setCloudBootstrap] = useState({
+    announcements: [],
+    maintenance: { enabled: false, message: '', eta: '' },
+    settings: {},
+  })
+
+  useEffect(() => {
+    let active = true
+    getVersion()
+      .then((ver) => {
+        if (active) setAppVersion(ver || '0.1.0')
+      })
+      .catch(() => {
+        if (active) setAppVersion('0.1.0')
+      })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  const updatePolicy = useMemo(() => {
+    if (!appVersion) return { mode: 'none' }
+    return evaluateUpdatePolicy(appVersion, cloudBootstrap?.settings?.desktop_config)
+  }, [appVersion, cloudBootstrap])
+
+  useEffect(() => {
+    let lastFetchedAt = 0
+    const loadBootstrap = () => {
+      const now = Date.now()
+      if (now - lastFetchedAt < 30_000) return
+      lastFetchedAt = now
+      fetchCloudBootstrap().then((data) => {
+        if (data) setCloudBootstrap(data)
+      })
+    }
+
+    loadBootstrap()
+    const handleFocus = () => loadBootstrap()
+    window.addEventListener('focus', handleFocus)
+    return () => window.removeEventListener('focus', handleFocus)
+  }, [])
   const [initialProgressSeconds, setInitialProgressSeconds] = useState(0)
   const [isSearchModalOpen, setIsSearchModalOpen] = useState(false)
   const [searchModalInitialQuery, setSearchModalInitialQuery] = useState('')
+  const [isTelegramGateOpen, setIsTelegramGateOpen] = useState(false)
+  const [isTelegramConnectOpen, setIsTelegramConnectOpen] = useState(false)
+  const pendingPlaybackRef = useRef(null)
   const [selectedTitleMatch, setSelectedTitleMatch] = useState(null)
+
+  // Dedicated Title Results state
+  const [titleResultsQuery, setTitleResultsQuery] = useState('')
+  const [titleResultsMovies, setTitleResultsMovies] = useState([])
+  const [titleResultsSeries, setTitleResultsSeries] = useState([])
+  const [isLoadingTitleResults, setIsLoadingTitleResults] = useState(false)
+  const [titleResultsError, setTitleResultsError] = useState(null)
+
+  // Dedicated Title Details & Spoty Files state
+  const [detailsOriginView, setDetailsOriginView] = useState('browse')
+  const [detailsTitle, setDetailsTitle] = useState(null)
+  const [detailsMetadata, setDetailsMetadata] = useState(null)
+  const [detailsFiles, setDetailsFiles] = useState([])
+  const [tvStepState, setTvStepState] = useState(null)
+  const [isLoadingDetailsFiles, setIsLoadingDetailsFiles] = useState(false)
+  const [detailsFilesError, setDetailsFilesError] = useState(null)
+  const [detailsFilesWarning, setDetailsFilesWarning] = useState(null)
+  const detailsRequestSeqRef = useRef(0)
+
+  // Preparing / Delivery state (in-window player artwork loading)
+  const [isPreparingStream, setIsPreparingStream] = useState(false)
+  const deliverySeqRef = useRef(0)
 
   // Direct Stream Routing state (/stream/:slug)
   const [isResolvingStream, setIsResolvingStream] = useState(false)
@@ -51,6 +227,49 @@ export default function App() {
   const [searchError, setSearchError] = useState(null)
   const [aiInterpretation, setAiInterpretation] = useState(null)
   const [isCached, setIsCached] = useState(false)
+
+  const desktopActivityState =
+    currentView === 'watch'
+      ? 'watching'
+      : isSearchModalOpen || isLoadingTitleResults || isSearching
+        ? 'searching'
+        : 'browsing'
+
+  // Lightweight non-blocking cloud presence heartbeat (~60s interval)
+  useEffect(() => {
+    if (!user?.id) return
+    let cancelled = false
+
+    const beat = async (state = desktopActivityState) => {
+      if (cancelled) return
+      let tgConnected
+      try {
+        const tg = await getTelegramAuthStatus()
+        if (typeof tg?.connected === 'boolean') tgConnected = tg.connected
+      } catch {
+        // Ignore local Telegram status errors during heartbeat
+      }
+      if (!cancelled) {
+        sendCloudHeartbeat({ activityState: state, telegramConnected: tgConnected })
+      }
+    }
+
+    beat()
+    const timer = setInterval(() => beat(), 60_000)
+
+    const handlePageHide = () => {
+      sendCloudHeartbeat({ activityState: 'offline', keepalive: true })
+    }
+    window.addEventListener('pagehide', handlePageHide)
+    window.addEventListener('beforeunload', handlePageHide)
+
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+      window.removeEventListener('pagehide', handlePageHide)
+      window.removeEventListener('beforeunload', handlePageHide)
+    }
+  }, [user?.id, desktopActivityState])
 
   // Delivery & Cinema Watch state
   const [selectedGroup, setSelectedGroup] = useState(null)
@@ -160,40 +379,70 @@ export default function App() {
 
       if (path === '/movies') {
         setActiveTab('movies')
+        setActiveCatalogCategory((prev) =>
+          prev?.id === 'popular-movies' ? prev : EXPLORE_CATALOGS['popular-movies']
+        )
       } else if (path === '/series' || path === '/shows') {
         setActiveTab('shows')
+        setActiveCatalogCategory((prev) =>
+          prev?.id === 'popular-tv-shows' ? prev : EXPLORE_CATALOGS['popular-tv-shows']
+        )
+      } else if (path.startsWith('/explore/')) {
+        const exploreId = path.replace('/explore/', '')
+        const matchedCatalog = EXPLORE_CATALOGS[exploreId]
+        if (matchedCatalog) {
+          setActiveCatalogCategory(matchedCatalog)
+          setActiveTab('explore')
+        } else {
+          setActiveCatalogCategory(null)
+          navigate('/')
+        }
       } else if (path === '/watchlist') {
+        setActiveCatalogCategory(null)
         setActiveTab('watchlist')
       } else if (path === '/history') {
+        setActiveCatalogCategory(null)
         setActiveTab('history')
       } else if (path === '/' || path === '') {
+        setActiveCatalogCategory(null)
         setActiveTab('home')
       }
     }
   }, [location.pathname])
 
-  // Handle activeTab changes (Home, Movies, Shows, Trending)
+  // Handle activeTab changes (Home, Movies, Shows, Explore, Featured)
   useEffect(() => {
-    if (activeTab === 'home') {
+    if (
+      activeTab === 'home' ||
+      activeTab === 'movies' ||
+      activeTab === 'shows' ||
+      activeTab === 'explore'
+    ) {
       setSearchQuery('')
+      setSelectedTitleMatch(null)
+      setSearchError(null)
       setRawCandidates([])
       setGroupedCandidates([])
-    } else if (activeTab === 'trending' || activeTab === 'movies' || activeTab === 'shows') {
+    } else if (activeTab === 'featured' || activeTab === 'trending') {
       setIsSearching(true)
-      const fetchPromise = activeTab === 'movies'
-        ? getPopularMovies(1)
-        : getTrendingMovies('week', 1)
-
-      fetchPromise
-        .then((data) => {
-          if (data && data.results && data.results.length > 0) {
-            const releasedMovies = data.results.filter((m) => isOttReleased(m))
+      Promise.all([
+        getCatalog('movie', 'imdbRating', 1),
+        getCatalog('tv', 'imdbRating', 1),
+      ])
+        .then(([moviesRes, tvRes]) => {
+          const results = [
+            ...(moviesRes?.results || []).map((m) => ({ ...m, media_type: 'movie' })),
+            ...(tvRes?.results || []).map((m) => ({ ...m, media_type: 'tv' })),
+          ]
+          if (results.length > 0) {
+            const releasedMovies = results.filter((m) => isOttReleased(m))
             const enrichment = {}
             const groups = releasedMovies.map((m) => {
-              enrichment[m.title] = m
+              const normalizedMeta = { ...m, media_type: m.media_type || 'movie' }
+              enrichment[normalizedMeta.title] = normalizedMeta
               return {
-                title: m.title,
-                metadata: m,
+                title: normalizedMeta.title,
+                metadata: normalizedMeta,
                 isTmdbCatalogue: true,
                 candidates: [],
               }
@@ -201,13 +450,7 @@ export default function App() {
             setMetadataEnrichment(enrichment)
             setGroupedCandidates(groups)
             setRawCandidates(groups.flatMap((g) => g.candidates))
-            setSearchQuery(
-              activeTab === 'movies'
-                ? 'Movies'
-                : activeTab === 'shows'
-                ? 'TV Shows'
-                : 'Trending Titles'
-            )
+            setSearchQuery('Featured Titles')
           }
         })
         .catch((e) => console.error('Failed to load catalogue:', e))
@@ -310,40 +553,241 @@ export default function App() {
     }
   }
 
-  // User selected a real TMDb title match -> now search Spoty Bot for that title
-  const handleSelectTmdbTitle = (titleMatch) => {
-    if (!titleMatch || !titleMatch.title) return
-    setSelectedTitleMatch(titleMatch)
-    setCurrentView('browse')
-    setActiveTab('home')
-    const spotyQuery = titleMatch.year
-      ? `${titleMatch.title} ${titleMatch.year}`
-      : titleMatch.title
-    handleSearch(spotyQuery, 1, titleMatch)
+  // Submit search -> open dedicated Title Results page (no Spoty or delivery calls)
+  const handleSubmitSearch = async (query, filterId = 'all') => {
+    const clean = (query || '').trim()
+    if (!clean) return
+
+    setTitleResultsQuery(clean)
+    setCurrentView('search')
+    setIsLoadingTitleResults(true)
+    setTitleResultsError(null)
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+    if (user?.id) {
+      sendCloudHeartbeat({ activityState: 'searching', event: 'search' })
+    }
+
+    try {
+      const data = await searchCatalogTitles(clean, filterId, 1)
+      const results = Array.isArray(data?.results) ? data.results : []
+      setTitleResultsMovies(results.filter((r) => r.media_type !== 'tv'))
+      setTitleResultsSeries(results.filter((r) => r.media_type === 'tv'))
+    } catch (err) {
+      setTitleResultsMovies([])
+      setTitleResultsSeries([])
+      setTitleResultsError(err?.message || 'Could not search titles. Please try again.')
+    } finally {
+      setIsLoadingTitleResults(false)
+    }
   }
 
-  // Handle movie selection from grid
-  const handleSelectMovie = (group) => {
-    // If this card is a TMDb catalogue title (no real Spoty files yet), search Spoty first
-    if (group?.isTmdbCatalogue || !group?.candidates || group.candidates.length === 0) {
-      const meta = group?.metadata || group
-      if (meta?.title) {
-        handleSelectTmdbTitle(meta)
+  const runTvEpisodePolling = async (tvSessionId, seq) => {
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 500))
+      if (seq !== detailsRequestSeqRef.current) return
+      try {
+        const res = await pollTvEpisodes(tvSessionId)
+        if (seq !== detailsRequestSeqRef.current) return
+        if (Array.isArray(res?.episodes) && res.episodes.length > 0) {
+          setDetailsFiles((prev) => {
+            const seen = new Set(prev.map((p) => p.candidate_id))
+            const next = [...prev]
+            for (const ep of res.episodes) {
+              if (!seen.has(ep.candidate_id)) {
+                seen.add(ep.candidate_id)
+                next.push(ep)
+              }
+            }
+            return next
+          })
+        }
+        setTvStepState((prev) =>
+          prev && prev.tv_session_id === tvSessionId
+            ? {
+                ...prev,
+                episodes_pending: Boolean(res?.episodes_pending),
+                episodes_partial: Boolean(res?.episodes_partial),
+              }
+            : prev
+        )
+        if (!res?.episodes_pending) break
+      } catch {
+        break
+      }
+    }
+  }
+
+  const handleSelectTvOption = async (option) => {
+    if (!tvStepState?.tv_session_id || !option?.callback_data) return
+    const seq = detailsRequestSeqRef.current
+    setIsLoadingDetailsFiles(true)
+    setDetailsFilesError(null)
+    try {
+      const res = await advanceTvStep(
+        tvStepState.tv_session_id,
+        tvStepState.step_message_id,
+        option.callback_data
+      )
+      if (seq !== detailsRequestSeqRef.current) return
+      setTvStepState(res)
+      if (res?.channel_requirement && (!res?.episodes || res.episodes.length === 0)) {
+        console.warn('[AvailableStreams] TV channel access required', {
+          title: detailsTitle?.title,
+        })
+        setDetailsFilesError(
+          sanitizeStreamsError('channel_requirement', detailsTitle?.title)
+        )
+      } else if (res?.step === 'episodes') {
+        const eps = Array.isArray(res.episodes) ? res.episodes : []
+        setDetailsFiles(eps)
+        if (res.episodes_pending && !(res.options?.length > 0 && eps.length === 0)) {
+          runTvEpisodePolling(res.tv_session_id, seq)
+        }
+      }
+    } catch (err) {
+      if (seq !== detailsRequestSeqRef.current) return
+      console.warn('[AvailableStreams] advanceTvStep failed:', err?.message || err)
+      setDetailsFilesError(sanitizeStreamsError(err?.message, detailsTitle?.title))
+    } finally {
+      if (seq === detailsRequestSeqRef.current) {
+        setIsLoadingDetailsFiles(false)
+      }
+    }
+  }
+
+  // Open Title Details page for a chosen title and fetch its files (TV bot vs Movie bot)
+  const loadDetailsFiles = async (titleObj, seq) => {
+    setIsLoadingDetailsFiles(true)
+    setDetailsFilesError(null)
+    setDetailsFilesWarning(null)
+    setTvStepState(null)
+
+    try {
+      const tgStatus = await getTelegramAuthStatus()
+      if (seq !== detailsRequestSeqRef.current) return
+      if (!tgStatus?.connected) {
+        setDetailsFiles([])
+        setDetailsFilesError('connect_telegram')
+        setIsLoadingDetailsFiles(false)
+        return
+      }
+    } catch {
+      if (seq !== detailsRequestSeqRef.current) return
+      setDetailsFiles([])
+      setDetailsFilesError('connect_telegram')
+      setIsLoadingDetailsFiles(false)
+      return
+    }
+
+    if (titleObj.media_type === 'tv') {
+      try {
+        const tvData = await searchTvShow(titleObj.title, titleObj.year, titleObj.media_type)
+        if (seq !== detailsRequestSeqRef.current) return
+        setTvStepState(tvData)
+        if (tvData?.step === 'episodes') {
+          setDetailsFiles(Array.isArray(tvData.episodes) ? tvData.episodes : [])
+          if (tvData.episodes_pending) {
+            runTvEpisodePolling(tvData.tv_session_id, seq)
+          }
+        } else {
+          setDetailsFiles([])
+        }
+      } catch (err) {
+        if (seq !== detailsRequestSeqRef.current) return
+        console.warn('[AvailableStreams] searchTvShow failed:', err?.message || err)
+        setDetailsFiles([])
+        setDetailsFilesError(sanitizeStreamsError(err?.message, titleObj.title))
+      } finally {
+        if (seq === detailsRequestSeqRef.current) {
+          setIsLoadingDetailsFiles(false)
+        }
       }
       return
     }
 
-    setInitialProgressSeconds(0)
-    setActiveMovieGroup(group)
-    if (group.candidates.length > 1) {
-      setSelectedGroup(group)
-    } else {
-      const single = group.candidates[0]
-      if (!single?.candidate_id && !single?.callback_data && !single?.start_payload) {
-        handleSelectTmdbTitle(group.metadata || { title: group.title })
-        return
+    const spotyQuery = titleObj.year
+      ? `${titleObj.title} ${titleObj.year}`
+      : titleObj.title
+    try {
+      const data = await searchMovies(spotyQuery, 1, true)
+      if (seq !== detailsRequestSeqRef.current) return
+      const candidates = data?.candidates || []
+      const filtered = filterMatchingCandidates(candidates, titleObj)
+      console.info('[DetailsStreams] search_counts', {
+        raw_count: candidates.length,
+        filtered_count: filtered.length,
+        has_channel_req: Boolean(data?.channel_requirement),
+        has_error: Boolean(data?.error),
+      })
+      setDetailsFiles(filtered)
+      if (data?.error && filtered.length > 0) {
+        console.warn('[AvailableStreams] partial search warning:', data.error)
+        setDetailsFilesWarning(sanitizeStreamsWarning(data.error))
+      } else if (data?.error) {
+        console.warn('[AvailableStreams] search error:', data.error)
+        setDetailsFilesError(sanitizeStreamsError(data.error, titleObj.title))
+      } else if (filtered.length === 0 && data?.channel_requirement) {
+        console.warn('[AvailableStreams] movie channel access required', {
+          title: titleObj.title,
+        })
+        setDetailsFilesError(
+          sanitizeStreamsError('channel_requirement', titleObj.title)
+        )
       }
-      startDelivery(single, group)
+    } catch (err) {
+      if (seq !== detailsRequestSeqRef.current) return
+      console.warn('[AvailableStreams] loadDetailsFiles failed:', err?.message || err)
+      setDetailsFiles([])
+      setDetailsFilesError(sanitizeStreamsError(err?.message, titleObj.title))
+    } finally {
+      if (seq === detailsRequestSeqRef.current) {
+        setIsLoadingDetailsFiles(false)
+      }
+    }
+  }
+
+  const openTitleDetails = (titleObj, origin = 'browse') => {
+    if (!titleObj?.title) return
+    const seq = ++detailsRequestSeqRef.current
+    setDetailsOriginView(origin)
+    setDetailsTitle(titleObj)
+    setDetailsMetadata(null)
+    setDetailsFiles([])
+    setDetailsFilesError(null)
+    setDeliveryError(null)
+    setSelectedTitleMatch(titleObj)
+    setCurrentView('details')
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+
+    getTitleDetailsMetadata(titleObj)
+      .then((data) => {
+        if (seq !== detailsRequestSeqRef.current) return
+        if (data && data.source !== 'fallback') {
+          setDetailsMetadata(data)
+        }
+      })
+      .catch(() => {})
+
+    loadDetailsFiles(titleObj, seq)
+  }
+
+  // User selected a real TMDb title match from SearchModal -> open Title Details
+  const handleSelectTmdbTitle = (titleMatch, origin = 'search') => {
+    if (!titleMatch || !titleMatch.title) return
+    openTitleDetails(titleMatch, origin)
+  }
+
+  // Handle movie selection from Home / Watchlist grid -> open unified Title Details
+  const handleSelectMovie = (group) => {
+    const meta = group?.metadata || {}
+    const titleObj = {
+      ...meta,
+      title: meta.title || group?.title,
+      year: meta.year || group?.year || null,
+      media_type: meta.media_type || 'movie',
+    }
+    if (titleObj.title) {
+      openTitleDetails(titleObj, 'browse')
     }
   }
 
@@ -354,6 +798,26 @@ export default function App() {
 
     const rawTitle = item.clean_title || item.title
     const slug = titleToSlug(rawTitle)
+
+    const resumedTitle = item.clean_title || item.title
+    const resumedMeta = {
+      ...item,
+      title: resumedTitle,
+      year: item.year || null,
+      poster_url: item.poster_url || null,
+      backdrop_url: item.backdrop_url || null,
+      logo_url: item.logo_url || null,
+      media_type: item.media_type || 'movie',
+    }
+
+    // Clear any stale Details-page state from a previously viewed title so
+    // WatchPage never inherits another movie's title, backdrop, or logo.
+    setDetailsTitle(null)
+    setDetailsMetadata(null)
+    setDetailsFiles([])
+    setDetailsFilesError(null)
+    setDetailsFilesWarning(null)
+    setTvStepState(null)
 
     if (item.stream_url) {
       let resolvedStreamUrl = item.stream_url
@@ -399,8 +863,8 @@ export default function App() {
         start_payload: item.start_payload,
       })
       setActiveMovieGroup({
-        title: item.clean_title || item.title,
-        metadata: item,
+        title: resumedTitle,
+        metadata: resumedMeta,
       })
       setCurrentView('watch')
       if (slug) {
@@ -418,8 +882,8 @@ export default function App() {
         start_payload: item.start_payload,
       }
       const group = {
-        title: item.clean_title || item.title,
-        metadata: item,
+        title: resumedTitle,
+        metadata: resumedMeta,
         candidates: [cand],
       }
       startDelivery(cand, group)
@@ -477,56 +941,92 @@ export default function App() {
     }
   }
 
-  // Start the 3-step stream delivery pipeline
+  // Start the stream delivery pipeline inside the player window (no delivery popup)
   const startDelivery = async (candidate, group = null) => {
+    if (!user) {
+      openAuthModal('signin')
+      return
+    }
+
+    try {
+      const tgStatus = await getTelegramAuthStatus()
+      if (!tgStatus?.connected) {
+        pendingPlaybackRef.current = { candidate, group }
+        setIsTelegramGateOpen(true)
+        return
+      }
+    } catch {
+      pendingPlaybackRef.current = { candidate, group }
+      setIsTelegramGateOpen(true)
+      return
+    }
+
+    const seq = ++deliverySeqRef.current
     setSelectedGroup(null)
-    setCandidateInDelivery(candidate)
+    setCandidateInDelivery(null)
     setDeliveryError(null)
     if (group) {
       setActiveMovieGroup(group)
+    } else if (detailsTitle) {
+      setActiveMovieGroup({
+        title: detailsTitle.title,
+        metadata: detailsMetadata || detailsTitle,
+        candidates: detailsFiles,
+      })
     }
-
-    const rawTitle = group?.title || candidate?.title || 'movie'
-    const slug = titleToSlug(rawTitle)
+    setActiveCandidate(candidate)
+    setActiveDelivery(null)
+    setIsPreparingStream(true)
+    setCurrentView('watch')
+    window.scrollTo({ top: 0, behavior: 'smooth' })
 
     try {
-      await selectCandidate(candidate)
-      const result = await deliverCandidate(candidate)
+      let result
+      if (
+        detailsTitle?.media_type === 'tv' &&
+        tvStepState?.tv_session_id &&
+        candidate?.candidate_id
+      ) {
+        result = await deliverTvEpisode(tvStepState.tv_session_id, candidate.candidate_id)
+      } else {
+        await selectCandidate(candidate)
+        result = await deliverCandidate(candidate)
+      }
+      if (seq !== deliverySeqRef.current) return
       if (!result.candidate_title) {
         result.candidate_title = candidate.title
       }
-      setCandidateInDelivery(null)
-      setActiveCandidate(candidate)
       setActiveDelivery(result)
-      setCurrentView('watch') // Transition into dedicated cinema watch page!
-      if (slug && !location.pathname.includes(`/stream/${slug}`)) {
-        navigate(`/stream/${slug}`)
-      }
-      window.scrollTo({ top: 0, behavior: 'smooth' })
+      setIsPreparingStream(false)
     } catch (err) {
       console.error('Delivery pipeline failed:', err)
-      setDeliveryError(err.message || 'Stream generation failed. Please try another release.')
+      if (seq !== deliverySeqRef.current) return
+      setIsPreparingStream(false)
+      setActiveDelivery(null)
+      setDeliveryError('Stream generation failed. Please choose another file.')
+      setCurrentView(detailsTitle ? 'details' : 'browse')
     }
   }
 
-  // Hero Quick Play -> open title-first selection prefilled with the featured title
-  const handleHeroQuickPlay = (query) => {
-    setSearchModalInitialQuery(query || '')
-    setIsSearchModalOpen(true)
+  // Hero Quick Play -> open Title Details for featured title
+  const handleHeroQuickPlay = (titleOrMovie) => {
+    if (titleOrMovie && typeof titleOrMovie === 'object' && titleOrMovie.title) {
+      openTitleDetails(titleOrMovie, 'browse')
+    } else {
+      setSearchModalInitialQuery(typeof titleOrMovie === 'string' ? titleOrMovie : '')
+      setIsSearchModalOpen(true)
+    }
   }
 
-  // Back from Cinema Watch page
+  // Back from Cinema Watch page -> return to the same Title Details & file list
   const handleBackFromWatch = () => {
-    setCurrentView('browse')
+    deliverySeqRef.current += 1
+    setIsPreparingStream(false)
     setActiveDelivery(null)
     setInitialProgressSeconds(0)
     setIsResolvingStream(false)
     setResolvingError(null)
-    if (window.history.length > 1) {
-      navigate(-1)
-    } else {
-      navigate('/')
-    }
+    setCurrentView(detailsTitle ? 'details' : 'browse')
   }
 
   // Global '/' keyboard shortcut to open search modal
@@ -541,39 +1041,82 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleGlobalKey)
   }, [])
 
-  return (
-    <div className="app-container">
-      {/* StreamVibe Navigation Header */}
-      <Navbar
-        onSearchClick={() => setIsSearchModalOpen(true)}
-        isBackendOnline={isBackendOnline}
-        activeTab={activeTab}
-        setActiveTab={(tab) => {
-          setActiveTab(tab)
-          setCurrentView('browse')
-          if (tab === 'home') {
-            setSearchQuery('')
-            setRawCandidates([])
-            setGroupedCandidates([])
-            setAiInterpretation(null)
-            setIsCached(false)
-          }
-        }}
-      />
+  if (updatePolicy.mode === 'required') {
+    return <ForcedUpdateScreen policy={updatePolicy} />
+  }
 
-      <main className="main-content">
-        {/* Dedicated OTT Cinema Watch Page or Direct Stream Loading */}
+  if (authLoading) {
+    return (
+      <div
+        className="app-container"
+        style={{
+          minHeight: '100vh',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          background: '#07080b',
+        }}
+      >
+        <Loader2 size={28} className="animate-spin" style={{ color: '#9f3038' }} />
+      </div>
+    )
+  }
+
+  if (!user) {
+    return (
+      <div
+        className="app-container"
+        style={{ minHeight: '100vh', background: '#07080b' }}
+      >
+        <AuthModal isOpen={true} onClose={() => {}} required={true} />
+      </div>
+    )
+  }
+
+  return (
+    <div className={`app-container ${currentView === 'watch' ? 'app-watch-mode' : ''}`}>
+      {updatePolicy.mode === 'optional' && <OptionalUpdateBanner policy={updatePolicy} />}
+      {/* StreamVibe Navigation Header (hidden in dedicated full-window player screen) */}
+      {currentView !== 'watch' && (
+        <Navbar
+          onSearchClick={() => setIsSearchModalOpen(true)}
+          isBackendOnline={isBackendOnline}
+          activeTab={activeTab}
+          announcements={cloudBootstrap.announcements}
+          setActiveTab={(tab) => {
+            setActiveTab(tab)
+            setCurrentView('browse')
+            if (tab === 'home') {
+              setSearchQuery('')
+              setRawCandidates([])
+              setGroupedCandidates([])
+              setAiInterpretation(null)
+              setIsCached(false)
+            }
+          }}
+        />
+      )}
+
+      <main className={`main-content ${currentView === 'watch' ? 'watch-fullscreen-shell' : ''}`}>
+        {/* Dedicated OTT Cinema Watch Page, Title Results, Title Details, or Browse */}
         {currentView === 'watch' ? (
-          activeDelivery && !isResolvingStream ? (
-            <WatchPage
-              delivery={activeDelivery}
-              candidate={activeCandidate}
-              group={activeMovieGroup}
-              initialProgressSeconds={initialProgressSeconds}
+          (activeDelivery || isPreparingStream) && !isResolvingStream ? (
+            <WatchErrorBoundary
+              key={activeDelivery?.stream_url || activeCandidate?.candidate_id || 'watch'}
               onBack={handleBackFromWatch}
-              onSwitchVersion={(ver) => startDelivery(ver, activeMovieGroup)}
-              onReconnectStream={handleReconnectStream}
-            />
+            >
+              <WatchPage
+                delivery={activeDelivery}
+                candidate={activeCandidate}
+                group={activeMovieGroup}
+                initialMetadata={activeMovieGroup?.metadata || detailsMetadata || detailsTitle}
+                isPreparingStream={isPreparingStream}
+                initialProgressSeconds={initialProgressSeconds}
+                onBack={handleBackFromWatch}
+                onSwitchVersion={(ver) => startDelivery(ver, activeMovieGroup)}
+                onReconnectStream={handleReconnectStream}
+              />
+            </WatchErrorBoundary>
           ) : isResolvingStream ? (
             <div className="stream-resolving-container">
               <div className="watch-nav-header" style={{ position: 'relative', zIndex: 1 }}>
@@ -634,6 +1177,52 @@ export default function App() {
               </div>
             </div>
           ) : null
+        ) : currentView === 'search' ? (
+          <SearchResults
+            query={titleResultsQuery}
+            movies={titleResultsMovies}
+            series={titleResultsSeries}
+            isLoading={isLoadingTitleResults}
+            error={titleResultsError}
+            onBack={() => setCurrentView('browse')}
+            onRetry={() => handleSubmitSearch(titleResultsQuery)}
+            onOpenSearch={() => {
+              setSearchModalInitialQuery(titleResultsQuery)
+              setIsSearchModalOpen(true)
+            }}
+            onSelectTitle={(item) => openTitleDetails(item, 'search')}
+          />
+        ) : currentView === 'details' && detailsTitle ? (
+          <Details
+            selectedTitle={detailsTitle}
+            titleMetadata={detailsMetadata}
+            files={detailsFiles}
+            isLoadingFiles={isLoadingDetailsFiles}
+            filesError={detailsFilesError}
+            filesWarning={detailsFilesWarning}
+            deliveryError={deliveryError}
+            tvStep={tvStepState}
+            onSelectTvOption={handleSelectTvOption}
+            onPollMoreEpisodes={() =>
+              tvStepState?.tv_session_id &&
+              runTvEpisodePolling(tvStepState.tv_session_id, detailsRequestSeqRef.current)
+            }
+            backLabel={detailsOriginView === 'search' ? 'Back to Results' : 'Back to Home'}
+            onBack={() => setCurrentView(detailsOriginView === 'search' ? 'search' : 'browse')}
+            onRetryFiles={() => loadDetailsFiles(detailsTitle, detailsRequestSeqRef.current)}
+            onConnectTelegram={() => {
+              pendingPlaybackRef.current = null
+              setIsTelegramGateOpen(true)
+            }}
+            onSelectFile={(file) =>
+              startDelivery(file, {
+                title: detailsTitle.title,
+                metadata: detailsMetadata || detailsTitle,
+                candidates: detailsFiles,
+              })
+            }
+            onDismissDeliveryError={() => setDeliveryError(null)}
+          />
         ) : (
           /* Browse & Discovery View */
           <div className={`browse-view-container ${searchQuery || activeTab !== 'home' ? 'with-search' : ''}`}>
@@ -651,6 +1240,48 @@ export default function App() {
                   onRemove={removeFromHistory}
                 />
               </div>
+            )}
+
+            {/* My Watchlist Rail (right below Continue Watching on Home) */}
+            {!searchQuery && activeTab === 'home' && homeWatchlistItems.length > 0 && (
+              <section className="content-section" aria-label="My Watchlist">
+                <div className="section-heading">
+                  <h2>
+                    <span />
+                    My Watchlist
+                  </h2>
+                  <div className="section-actions">
+                    <button type="button" onClick={() => navigate('/watchlist')}>
+                      See all
+                    </button>
+                  </div>
+                </div>
+                <div className="rail-wrap">
+                  <div className="media-rail">
+                    {homeWatchlistItems.slice(0, 18).map((item) => (
+                      <MovieCard
+                        key={item.title}
+                        group={{
+                          title: item.title,
+                          metadata: item,
+                          isTmdbCatalogue: true,
+                          candidates: [],
+                        }}
+                        metadata={item}
+                        onSelect={() =>
+                          openTitleDetails(
+                            {
+                              ...item,
+                              title: item.clean_title || item.title,
+                            },
+                            'browse'
+                          )
+                        }
+                      />
+                    ))}
+                  </div>
+                </div>
+              </section>
             )}
 
             <div className="browse-body-container">
@@ -712,7 +1343,7 @@ export default function App() {
                       </div>
                       <h3 className="empty-title">Your Watchlist is Empty</h3>
                       <p className="empty-description">
-                        Explore our catalogue or trending titles and click "+ Add to Watchlist" to save titles here.
+                        Explore our catalogue or featured titles and click "+ Add to Watchlist" to save titles here.
                       </p>
                       <button
                         type="button"
@@ -741,15 +1372,15 @@ export default function App() {
                             ],
                           }}
                           metadata={item}
-                          onSelect={() => {
-                            const rawTitle = item.clean_title || item.title
-                            const slug = titleToSlug(rawTitle)
-                            if (slug) {
-                              navigate(`/stream/${slug}`)
-                            } else {
-                              handleSearch(rawTitle, 1)
-                            }
-                          }}
+                          onSelect={() =>
+                            openTitleDetails(
+                              {
+                                ...item,
+                                title: item.clean_title || item.title,
+                              },
+                              'browse'
+                            )
+                          }
                         />
                       ))}
                     </div>
@@ -807,6 +1438,20 @@ export default function App() {
                     </div>
                   )}
                 </section>
+              ) : (activeTab === 'movies' || activeTab === 'shows' || activeTab === 'explore') && !searchQuery ? (
+                <ExploreCatalogPage
+                  category={
+                    activeCatalogCategory ||
+                    (activeTab === 'shows'
+                      ? EXPLORE_CATALOGS['popular-tv-shows']
+                      : EXPLORE_CATALOGS['popular-movies'])
+                  }
+                  onSelectMovie={handleSelectMovie}
+                  onBack={() => {
+                    setActiveCatalogCategory(null)
+                    navigate('/')
+                  }}
+                />
               ) : (
                 /* Results / Discovery Movie Grid */
                 <MovieGrid
@@ -822,9 +1467,33 @@ export default function App() {
                   hasNextPage={hasNextPage}
                   onPageChange={(newPage) => handleSearch(searchQuery, newPage)}
                   onSelectMovie={handleSelectMovie}
+                  priorityItems={homePriorityItems}
+                  onSeeAll={(category) => {
+                    if (!category) return
+                    const resolvedCategory = EXPLORE_CATALOGS[category.id] || {
+                      id: category.id,
+                      title: category.title,
+                      mediaType: category.mediaType || 'movie',
+                      catalog: category.catalog || 'top',
+                    }
+                    setActiveCatalogCategory(resolvedCategory)
+                    if (resolvedCategory.id === 'popular-movies') {
+                      navigate('/movies')
+                    } else if (resolvedCategory.id === 'popular-tv-shows') {
+                      navigate('/series')
+                    } else {
+                      navigate(`/explore/${resolvedCategory.id}`)
+                    }
+                  }}
+                  onBackHome={() => {
+                    setActiveCatalogCategory(null)
+                    navigate('/')
+                  }}
                   onQuickSearch={(titleOrMovie) => {
                     if (titleOrMovie && typeof titleOrMovie === 'object' && titleOrMovie.title) {
-                      handleSelectTmdbTitle(titleOrMovie)
+                      // Selecting a catalog card from a home rail opens details
+                      // from Browse; the default handler origin is Search.
+                      handleSelectTmdbTitle(titleOrMovie, 'browse')
                     } else {
                       setSearchModalInitialQuery(typeof titleOrMovie === 'string' ? titleOrMovie : '')
                       setIsSearchModalOpen(true)
@@ -859,45 +1528,16 @@ export default function App() {
         )}
       </main>
 
-      {/* Version Picker Modal */}
-      {selectedGroup && (
-        <VersionPickerModal
-          group={selectedGroup}
-          onClose={() => setSelectedGroup(null)}
-          onSelectCandidate={(cand) => startDelivery(cand, selectedGroup)}
-        />
-      )}
-
-      {/* Delivery Pipeline Modal */}
-      {candidateInDelivery && (
-        <DeliveryModal
-          candidate={candidateInDelivery}
-          movieGroup={activeMovieGroup}
-          error={deliveryError}
-          onClose={() => {
-            setCandidateInDelivery(null)
-            setDeliveryError(null)
-          }}
-          onTryAnother={() => {
-            const grp = activeMovieGroup
-            setCandidateInDelivery(null)
-            setDeliveryError(null)
-            if (grp?.candidates && grp.candidates.length > 1) {
-              setSelectedGroup(grp)
-            }
-          }}
-        />
-      )}
-
-      {/* Title-First Search Modal */}
-      <SearchModal
+      {/* Stremio-adapted Search Bar Modal */}
+      <SearchBarModal
         isOpen={isSearchModalOpen}
         initialQuery={searchModalInitialQuery}
         onClose={() => {
           setIsSearchModalOpen(false)
           setSearchModalInitialQuery('')
         }}
-        onSelectTitle={handleSelectTmdbTitle}
+        onSelectTitle={(item) => handleSelectTmdbTitle(item, 'search')}
+        onSubmitSearch={handleSubmitSearch}
       />
 
       {/* Supabase Authentication Modal */}
@@ -905,6 +1545,51 @@ export default function App() {
         isOpen={isAuthModalOpen}
         onClose={closeAuthModal}
       />
+
+      {/* Telegram Playback Gate Modal */}
+      <TelegramGateModal
+        isOpen={isTelegramGateOpen}
+        onConnect={() => {
+          setIsTelegramGateOpen(false)
+          setIsTelegramConnectOpen(true)
+        }}
+        onClose={() => {
+          pendingPlaybackRef.current = null
+          setIsTelegramGateOpen(false)
+        }}
+      />
+
+      {/* Telegram Connect Flow Modal (opened from playback gate) */}
+      <AccountCenterModal
+        isOpen={isTelegramConnectOpen}
+        initialAddAccount={true}
+        onClose={() => {
+          pendingPlaybackRef.current = null
+          setIsTelegramConnectOpen(false)
+        }}
+        onStatusChange={(nextStatus) => {
+          if (nextStatus?.connected) {
+            window.dispatchEvent(
+              new CustomEvent('cineforge-telegram-owner-synced', {
+                detail: { ownerId: user?.id || null },
+              })
+            )
+            setIsTelegramConnectOpen(false)
+            const pending = pendingPlaybackRef.current
+            pendingPlaybackRef.current = null
+            if (pending?.candidate) {
+              startDelivery(pending.candidate, pending.group)
+            } else if (currentView === 'details' && detailsTitle) {
+              loadDetailsFiles(detailsTitle, detailsRequestSeqRef.current)
+            }
+          }
+        }}
+      />
+
+      {/* Fixed Bottom Maintenance Notice (hidden during full-window playback) */}
+      {currentView !== 'watch' && (
+        <MaintenanceBanner maintenance={cloudBootstrap.maintenance} />
+      )}
     </div>
   )
 }

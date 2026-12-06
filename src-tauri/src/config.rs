@@ -59,3 +59,57 @@ impl Default for ServerConfig {
         }
     }
 }
+
+/// Resolves Telegram MTProto API credentials for the backend and sidecar.
+/// Runtime environment variables (including loaded `.env` files in dev) always
+/// take precedence; packaged builds fall back to compile-time embedded Rust values.
+pub fn resolve_telegram_credentials() -> Result<(i32, String), String> {
+    let runtime_id = std::env::var("TELEGRAM_API_ID")
+        .or_else(|_| std::env::var("CINEFORGE_TELEGRAM_API_ID"))
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
+    #[cfg(not(test))]
+    let api_id_raw = runtime_id.or_else(|| {
+        option_env!("CINEFORGE_BUILD_TELEGRAM_API_ID")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    });
+    #[cfg(test)]
+    let api_id_raw = runtime_id;
+
+    let api_id_raw = api_id_raw.ok_or_else(|| {
+        "Telegram API credentials are not configured. Please define TELEGRAM_API_ID and TELEGRAM_API_HASH in your Cineforge environment or .env file."
+            .to_string()
+    })?;
+
+    let api_id = api_id_raw.parse::<i32>().map_err(|_| {
+        "Invalid TELEGRAM_API_ID format: expected a valid integer.".to_string()
+    })?;
+    if api_id <= 0 {
+        return Err("Invalid TELEGRAM_API_ID format: expected a positive integer.".to_string());
+    }
+
+    let runtime_hash = std::env::var("TELEGRAM_API_HASH")
+        .or_else(|_| std::env::var("CINEFORGE_TELEGRAM_API_HASH"))
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
+    #[cfg(not(test))]
+    let api_hash = runtime_hash.or_else(|| {
+        option_env!("CINEFORGE_BUILD_TELEGRAM_API_HASH")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    });
+    #[cfg(test)]
+    let api_hash = runtime_hash;
+
+    let api_hash = api_hash.ok_or_else(|| {
+        "Telegram API Hash is missing. Please define TELEGRAM_API_HASH in your Cineforge environment or .env file."
+            .to_string()
+    })?;
+
+    Ok((api_id, api_hash))
+}

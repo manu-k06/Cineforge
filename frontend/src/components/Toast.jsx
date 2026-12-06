@@ -14,17 +14,23 @@ export function ToastItem({ toast, onDismiss }) {
     }
   }, [toast, onDismiss])
 
+  const hasTitle = typeof toast?.title === 'string' && toast.title.trim().length > 0
+  const hasMessage = typeof toast?.message === 'string' && toast.message.trim().length > 0
+  if (!hasTitle && !hasMessage) {
+    return null
+  }
+
   const isError = toast.type === 'error'
   const isSuccess = toast.type === 'success'
 
-  const iconColor = isError ? '#f87171' : isSuccess ? '#4ade80' : '#38bdf8'
+  const iconColor = isError ? '#e39a9d' : isSuccess ? '#4ade80' : '#38bdf8'
   const borderColor = isError
-    ? 'rgba(239, 68, 68, 0.35)'
+    ? 'rgba(159, 48, 56, 0.45)'
     : isSuccess
     ? 'rgba(34, 197, 94, 0.35)'
     : 'rgba(56, 189, 248, 0.35)'
   const glowColor = isError
-    ? 'rgba(239, 68, 68, 0.15)'
+    ? 'rgba(159, 48, 56, 0.16)'
     : isSuccess
     ? 'rgba(34, 197, 94, 0.15)'
     : 'rgba(56, 189, 248, 0.15)'

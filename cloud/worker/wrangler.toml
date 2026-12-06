@@ -1,0 +1,12 @@
+name = "cineforge-cloud-api"
+main = "src/index.ts"
+compatibility_date = "2025-02-14"
+
+[vars]
+ADMIN_ORIGIN = "https://admin.cineforge.app,https://cineforge-admin-web.pages.dev"
+DESKTOP_ORIGINS = "tauri://localhost,https://tauri.localhost,http://tauri.localhost,http://localhost:5173,http://127.0.0.1:5173"
+
+# Set secrets via `wrangler secret put`:
+# - SUPABASE_URL
+# - SUPABASE_SERVICE_ROLE_KEY
+# - AUDIT_IP_SALT
