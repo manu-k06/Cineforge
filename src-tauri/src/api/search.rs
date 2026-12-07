@@ -10,9 +10,11 @@ use std::sync::Arc;
 
 use crate::models::delivery::{CandidateDeliveryRequest, CandidateDeliveryResponse};
 use crate::models::search::{
-    SearchResponse, SearchSuggestionsResponse, SelectedResultRequest, SelectedResultResponse,
-    TvBotStepResponse, TvDeliverRequest, TvEpisodesPollResponse, TvStepRequest,
+    ChannelAccessStatus, ChannelGateResponse, SearchResponse, SearchSuggestionsResponse,
+    SelectedResultRequest, SelectedResultResponse, TvBotStepResponse, TvDeliverRequest,
+    TvEpisodesPollResponse, TvStepRequest,
 };
+use crate::services::channel_gate::RetryActionKind;
 use crate::services::telegram_delivery::{
     JoinChannelOutcome, TelegramDeliveryError, TelegramDeliveryService,
 };
@@ -115,6 +117,20 @@ fn map_delivery_error(err: TelegramDeliveryError) -> (StatusCode, Json<serde_jso
                 "channel_requirement": req
             })),
         ),
+        TelegramDeliveryError::ChannelAccess(gate) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "detail": gate.message,
+                "status": gate.status,
+                "channels": gate.channels,
+                "retry_available": gate.retry_available,
+                "approval_required": gate.approval_required,
+                "message": gate.message,
+                "flow_id": gate.flow_id,
+                "retry_after_seconds": gate.retry_after_seconds,
+                "channel_access": gate,
+            })),
+        ),
         TelegramDeliveryError::Timeout(bot, secs) => (
             StatusCode::GATEWAY_TIMEOUT,
             Json(json!({
@@ -157,7 +173,7 @@ async fn search_movies_handler(
 
     state
         .search_service
-        .search_movies(&q, page, max_pages)
+        .search_movies_with_gate(&q, page, max_pages, &state.delivery_service)
         .await
         .map(Json)
         .map_err(map_search_error)
@@ -194,7 +210,7 @@ async fn find_versions_handler(
 
     state
         .search_service
-        .search_movies(&title, 1, max_pages)
+        .search_movies_with_gate(&title, 1, max_pages, &state.delivery_service)
         .await
         .map(Json)
         .map_err(map_search_error)
@@ -327,16 +343,173 @@ async fn tv_deliver_handler(
         .await
     {
         Ok(res) => Ok(Json(res)),
-        Err(TelegramDeliveryError::NotConnected) => Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({
-                "detail": "Your Telegram account is not connected. Please connect your account in Cineforge settings."
-            })),
+        Err(TelegramDeliveryError::ChannelAccess(mut gate)) => {
+            if let Ok((expected_gen, scope)) =
+                state.delivery_service.channel_gate().sync_account_scope().await
+            {
+                let flow_id = state
+                    .delivery_service
+                    .channel_gate()
+                    .register_flow(
+                        RetryActionKind::DeliverTvEpisode {
+                            tv_session_id: payload.tv_session_id.clone(),
+                            candidate_id: payload.candidate_id.clone(),
+                        },
+                        &scope,
+                        expected_gen,
+                    )
+                    .await;
+                gate.flow_id = Some(flow_id);
+            }
+            Err(map_delivery_error(TelegramDeliveryError::ChannelAccess(gate)))
+        }
+        Err(TelegramDeliveryError::NotConnected) => Err(map_delivery_error(
+            TelegramDeliveryError::NotConnected,
         )),
         Err(err) => Err((
             StatusCode::BAD_GATEWAY,
             Json(json!({ "detail": err.to_string() })),
         )),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChannelGateRetryRequest {
+    pub flow_id: String,
+}
+
+async fn channel_gate_retry_handler(
+    State(state): State<Arc<SearchApiState>>,
+    Json(payload): Json<ChannelGateRetryRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let flow = state
+        .delivery_service
+        .channel_gate()
+        .get_flow(&payload.flow_id)
+        .await
+        .map_err(|err_kind| {
+            let status = err_kind.to_status();
+            let gate = ChannelGateResponse {
+                status,
+                channels: vec![],
+                retry_available: status != ChannelAccessStatus::NotConnected,
+                approval_required: false,
+                message: err_kind.friendly_message(),
+                flow_id: None,
+                retry_after_seconds: err_kind.retry_after_seconds(),
+            };
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "detail": gate.message,
+                    "channel_access": gate,
+                })),
+            )
+        })?;
+
+    match flow.action {
+        RetryActionKind::MovieSearch {
+            query,
+            page,
+            max_pages,
+        } => {
+            let res = state
+                .search_service
+                .search_movies_with_gate(&query, page, max_pages, &state.delivery_service)
+                .await
+                .map_err(map_search_error)?;
+            Ok(Json(json!({
+                "stage": "movie_search",
+                "result": res,
+                "channel_access": res.channel_access,
+            })))
+        }
+        RetryActionKind::TvSearch {
+            query,
+            year,
+            media_type,
+        } => {
+            let res = state
+                .tv_search_service
+                .start_tv_search_with_context(&query, year, media_type.as_deref())
+                .await
+                .map_err(map_tv_error)?;
+            Ok(Json(json!({
+                "stage": "tv_search",
+                "result": res,
+                "channel_access": res.channel_access,
+            })))
+        }
+        RetryActionKind::TvStep {
+            tv_session_id,
+            step_message_id,
+            callback_data,
+        } => {
+            let req = TvStepRequest {
+                tv_session_id,
+                step_message_id,
+                callback_data,
+            };
+            let res = state
+                .tv_search_service
+                .advance_tv_step(&req)
+                .await
+                .map_err(map_tv_error)?;
+            Ok(Json(json!({
+                "stage": "tv_step",
+                "result": res,
+                "channel_access": res.channel_access,
+            })))
+        }
+        RetryActionKind::TvEpisodes { tv_session_id } => {
+            let res = state
+                .tv_search_service
+                .poll_tv_episodes(&tv_session_id)
+                .await
+                .map_err(map_tv_error)?;
+            Ok(Json(json!({
+                "stage": "tv_episodes",
+                "result": res,
+                "channel_access": res.channel_access,
+            })))
+        }
+        RetryActionKind::DeliverCandidate { request } => {
+            let res = state
+                .delivery_service
+                .deliver_candidate(&request, state.axum_port)
+                .await
+                .map_err(map_delivery_error)?;
+            Ok(Json(json!({
+                "stage": "deliver_candidate",
+                "result": res,
+                "channel_access": serde_json::Value::Null,
+            })))
+        }
+        RetryActionKind::DeliverTvEpisode {
+            tv_session_id,
+            candidate_id,
+        } => {
+            let saved = state
+                .tv_search_service
+                .resolve_saved_episode(&tv_session_id, &candidate_id)
+                .await
+                .map_err(map_tv_error)?;
+            let res = state
+                .delivery_service
+                .deliver_verified_message(
+                    &saved.source_bot,
+                    saved.source_message_id,
+                    Some(&saved.title),
+                    state.axum_port,
+                )
+                .await
+                .map_err(map_delivery_error)?;
+            Ok(Json(json!({
+                "stage": "deliver_tv_episode",
+                "result": res,
+                "channel_access": serde_json::Value::Null,
+            })))
+        }
     }
 }
 
@@ -364,6 +537,7 @@ pub fn create_search_router(
         .route("/search/versions", get(find_versions_handler))
         .route("/search/deliver", post(deliver_candidate_handler))
         .route("/search/fsub/join", post(join_channel_handler))
+        .route("/search/channel-gate/retry", post(channel_gate_retry_handler))
         .route("/tv/search", get(tv_search_handler))
         .route("/tv/step", post(tv_step_handler))
         .route("/tv/episodes", get(tv_episodes_handler))

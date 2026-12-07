@@ -159,6 +159,8 @@ export default function Details({
   filesError = null,
   filesWarning = null,
   deliveryError = null,
+  hasChannelGate = false,
+  onOpenChannelGate,
   tvStep = null,
   onSelectTvOption,
   onPollMoreEpisodes,
@@ -193,6 +195,9 @@ export default function Details({
   const backdropUrl = merged.backdrop_url || merged.poster_url || null
   const logoUrl = merged.logo_url || null
   const isTv = merged.media_type === 'tv'
+  // A live TV step is authoritative: metadata can be incomplete or incorrectly
+  // labelled, but the backend response still contains the actual menu options.
+  const hasTvStepOptions = Array.isArray(tvStep?.options) && tvStep.options.length > 0
   const [logoFailed, setLogoFailed] = useState(false)
 
   useEffect(() => {
@@ -448,12 +453,28 @@ export default function Details({
             {!isLoadingFiles && filesError && filesError !== 'connect_telegram' && (
               <div className={styles['empty-streams']}>
                 <AlertTriangle size={24} className="text-ember" />
-                <span>{sanitizeStreamsError(filesError, title)}</span>
-                {onRetryFiles && (
-                  <button type="button" className="btn btn-secondary btn-sm" onClick={onRetryFiles}>
+                <span>
+                  {hasChannelGate
+                    ? 'Telegram channel access is required to continue.'
+                    : sanitizeStreamsError(filesError, title)}
+                </span>
+                {hasChannelGate && onOpenChannelGate ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    style={{ backgroundColor: '#9f3038', borderColor: 'rgba(159, 48, 56, 0.52)' }}
+                    onClick={onOpenChannelGate}
+                  >
                     <RefreshCw size={14} />
-                    <span>Retry</span>
+                    <span>Open Channel Access</span>
                   </button>
+                ) : (
+                  onRetryFiles && (
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={onRetryFiles}>
+                      <RefreshCw size={14} />
+                      <span>Retry</span>
+                    </button>
+                  )
                 )}
               </div>
             )}
@@ -469,10 +490,8 @@ export default function Details({
 
             {!isLoadingFiles &&
               !filesError &&
-              isTv &&
               tvStep &&
-              Array.isArray(tvStep.options) &&
-              tvStep.options.length > 0 &&
+              hasTvStepOptions &&
               filteredFiles.length === 0 && (
                 <div className={styles['tv-step-box']}>
                   <div className={styles['tv-step-heading']}>
@@ -516,7 +535,6 @@ export default function Details({
 
             {!isLoadingFiles &&
               !filesError &&
-              isTv &&
               tvStep?.step === 'episodes' &&
               (tvStep.episodes_pending || tvStep.episodes_partial) && (
                 <div className={styles['tv-status-banner']}>
@@ -541,7 +559,7 @@ export default function Details({
             {!isLoadingFiles &&
               !filesError &&
               filteredFiles.length === 0 &&
-              !(isTv && tvStep && tvStep.options?.length > 0) && (
+              !hasTvStepOptions && (
                 <div className={styles['empty-streams']}>
                   <Film size={28} opacity={0.45} />
                   <span>No matching files found.</span>

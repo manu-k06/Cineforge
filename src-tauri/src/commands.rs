@@ -124,7 +124,15 @@ pub fn vlc_set_display_mode(
 
 #[cfg(not(test))]
 #[tauri::command]
+pub fn vlc_set_cursor_hidden(state: State<'_, VlcState>, hidden: bool) -> Result<(), String> {
+    get_vlc(&state)?.send(VlcCommand::SetCursorHidden { hidden })
+}
+
+#[cfg(not(test))]
+#[tauri::command]
 pub fn vlc_set_fullscreen(window: tauri::WebviewWindow, fullscreen: bool) -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    crate::services::vlc_player::win_host::set_host_cursor_hidden(false);
     window
         .set_fullscreen(fullscreen)
         .map_err(|e| format!("Failed to toggle fullscreen: {e}"))?;

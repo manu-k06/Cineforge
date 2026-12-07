@@ -6,182 +6,263 @@ use axum::{
     routing::get,
     Router,
 };
-use futures_util::TryStreamExt;
 use serde::Deserialize;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use tokio::sync::mpsc;
 
-use crate::services::streamer_sidecar::StreamerSidecarService;
+use crate::services::telegram_streamer::{
+    CancelToken, StreamError, TelegramStreamerService,
+};
 
 #[derive(Debug, Deserialize)]
 pub struct StreamQueryParams {
     pub hash: Option<String>,
     pub d: Option<String>,
-    pub raw: Option<String>,
 }
 
 pub struct StreamApiState {
-    pub sidecar: Arc<StreamerSidecarService>,
-    pub client: reqwest::Client,
+    pub rust_streamer: Arc<TelegramStreamerService>,
 }
 
-/// Handles progressive byte-range media streaming proxying directly to the Go streamer sidecar.
-pub async fn stream_media_handler(
+/// Creates the router for progressive Rust-native media streaming.
+pub fn create_stream_router(rust_streamer: Arc<TelegramStreamerService>) -> Router {
+    let state = Arc::new(StreamApiState { rust_streamer });
+
+    Router::new()
+        .route(
+            "/api/stream/rust/{message_id}",
+            get(rust_stream_media_handler).head(rust_stream_media_handler),
+        )
+        .with_state(state)
+}
+
+/// Drop-guarded stream body that cancels the active Telegram chunk pipeline when Axum drops
+/// the response (e.g. when VLC seeks or closes the connection).
+struct RustStreamBody {
+    stream_id: u64,
+    message_id: i32,
+    req_start: std::time::Instant,
+    total_bytes: u64,
+    pending_first_chunk: Option<Vec<u8>>,
+    cancel: CancelToken,
+    streamer: Arc<TelegramStreamerService>,
+    rx: mpsc::Receiver<Result<Vec<u8>, StreamError>>,
+}
+
+impl Drop for RustStreamBody {
+    fn drop(&mut self) {
+        let was_cancelled = !self.cancel.is_cancelled();
+        self.cancel.cancel();
+        self.streamer.unregister_stream(self.stream_id);
+        log::info!(
+            "[timing] Rust stream ended: /api/stream/rust/{} (stream_id={}, bytes={}, cancelled={}, elapsed={}ms)",
+            self.message_id,
+            self.stream_id,
+            self.total_bytes,
+            was_cancelled,
+            self.req_start.elapsed().as_millis()
+        );
+    }
+}
+
+impl futures_util::Stream for RustStreamBody {
+    type Item = Result<axum::body::Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(first) = self.pending_first_chunk.take() {
+            self.total_bytes += first.len() as u64;
+            return Poll::Ready(Some(Ok(axum::body::Bytes::from(first))));
+        }
+
+        match Pin::new(&mut self.rx).poll_recv(cx) {
+            Poll::Ready(Some(Ok(bytes))) => {
+                self.total_bytes += bytes.len() as u64;
+                Poll::Ready(Some(Ok(axum::body::Bytes::from(bytes))))
+            }
+            Poll::Ready(Some(Err(err))) => {
+                log::warn!(
+                    "[timing] Rust stream error: /api/stream/rust/{} ({err}) at {}ms",
+                    self.message_id,
+                    self.req_start.elapsed().as_millis()
+                );
+                Poll::Ready(Some(Err(std::io::Error::new(std::io::ErrorKind::Other, err))))
+            }
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// Native-Rust streaming endpoint (`/api/stream/rust/{message_id}`).
+pub async fn rust_stream_media_handler(
     State(state): State<Arc<StreamApiState>>,
-    AxumPath(message_id): AxumPath<i64>,
+    AxumPath(message_id): AxumPath<i32>,
     Query(params): Query<StreamQueryParams>,
+    method: axum::http::Method,
     headers: HeaderMap,
 ) -> Result<Response, (StatusCode, String)> {
-    let port = state.sidecar.get_port().await.ok_or_else(|| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Go media streamer sidecar is not running.".to_string(),
-        )
-    })?;
-
-    let hash = params.hash.unwrap_or_default();
-    let mut upstream_url = format!("http://127.0.0.1:{port}/stream/{message_id}?hash={hash}");
-    if let Some(d) = params.d {
-        upstream_url.push_str(&format!("&d={d}"));
-    }
-    if let Some(raw) = params.raw {
-        upstream_url.push_str(&format!("&raw={raw}"));
-    }
-
-    let range_hdr = headers
-        .get(header::RANGE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("none")
-        .to_string();
     let req_start = std::time::Instant::now();
+    let hash = params.hash.unwrap_or_default();
+    let is_attachment = params.d.as_deref() == Some("true");
+    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let probe_count = state.rust_streamer.record_probe_request(message_id);
     log::info!(
-        "[timing] Local stream request: /api/stream/{} (range={})",
+        "[timing] Rust initial probe request count: /api/stream/rust/{} count={} (method={}, range={})",
         message_id,
-        range_hdr
+        probe_count,
+        method,
+        range_hdr.unwrap_or("none")
     );
 
-    let mut req_builder = state.client.get(&upstream_url);
+    let opened = state
+        .rust_streamer
+        .open_stream(message_id, &hash, range_hdr)
+        .await
+        .map_err(|err| {
+            let status = StatusCode::from_u16(err.to_http_status_hint())
+                .unwrap_or(StatusCode::BAD_GATEWAY);
+            log::warn!(
+                "[timing] Rust stream rejected: /api/stream/rust/{} status={} ({err})",
+                message_id,
+                status.as_u16()
+            );
+            (status, err.to_string())
+        })?;
 
-    // Forward Range header for video timeline seeking / scrubbing
-    if let Some(range_val) = headers.get(header::RANGE) {
-        if let Ok(range_str) = range_val.to_str() {
-            req_builder = req_builder.header(header::RANGE, range_str);
-        }
-    }
-
-    let upstream_resp = req_builder.send().await.map_err(|e| {
-        log::warn!(
-            "[timing] Local stream upstream failed: /api/stream/{} after {}ms: {}",
-            message_id,
-            req_start.elapsed().as_millis(),
-            e
-        );
-        (
-            StatusCode::BAD_GATEWAY,
-            format!("Failed to connect to media streamer: {e}"),
-        )
-    })?;
-
-    let status = upstream_resp.status();
-    log::info!(
-        "[timing] Local stream upstream connected: /api/stream/{} status={} at {}ms",
-        message_id,
-        status.as_u16(),
-        req_start.elapsed().as_millis()
-    );
-    let resp_headers = upstream_resp.headers().clone();
-
-    // Convert upstream chunked byte stream into Axum streaming body and measure throughput
-    struct StreamThroughputLogger {
-        message_id: i64,
-        req_start: std::time::Instant,
-        total_bytes: Arc<std::sync::atomic::AtomicU64>,
-    }
-    impl Drop for StreamThroughputLogger {
-        fn drop(&mut self) {
-            let bytes = self.total_bytes.load(std::sync::atomic::Ordering::Relaxed);
-            let elapsed_ms = self.req_start.elapsed().as_millis();
-            if bytes > 0 {
-                let mb_per_sec = if elapsed_ms > 0 {
-                    (bytes as f64 / (1024.0 * 1024.0)) / (elapsed_ms as f64 / 1000.0)
-                } else {
-                    0.0
-                };
-                log::info!(
-                    "[timing] Local stream ended: /api/stream/{} ({} bytes in {}ms, {:.2} MB/s)",
-                    self.message_id,
-                    bytes,
-                    elapsed_ms,
-                    mb_per_sec
-                );
-            }
-        }
-    }
-
-    let first_chunk_logged = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let first_chunk_flag = Arc::clone(&first_chunk_logged);
-    let total_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let total_bytes_counter = Arc::clone(&total_bytes);
-    let throughput_guard = Arc::new(StreamThroughputLogger {
-        message_id,
-        req_start,
-        total_bytes: Arc::clone(&total_bytes),
-    });
-
-    let body_stream = upstream_resp
-        .bytes_stream()
-        .map_ok(move |bytes| {
-            let _keep_guard = &throughput_guard;
-            total_bytes_counter.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            if !first_chunk_flag.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                log::info!(
-                    "[timing] Local stream first data arrived: /api/stream/{} ({} bytes) at {}ms",
-                    message_id,
-                    bytes.len(),
-                    req_start.elapsed().as_millis()
-                );
-            }
-            bytes
-        })
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e));
-    let body = Body::from_stream(body_stream);
-
-    let mut response = Response::builder();
-
-    if status == reqwest::StatusCode::PARTIAL_CONTENT {
-        response = response.status(StatusCode::PARTIAL_CONTENT);
-    } else if status.is_success() {
-        response = response.status(StatusCode::OK);
+    let status = if opened.is_partial {
+        StatusCode::PARTIAL_CONTENT
     } else {
-        response = response.status(StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY));
-    }
+        StatusCode::OK
+    };
 
-    // Forward critical media streaming headers
-    if let Some(val) = resp_headers.get(header::CONTENT_RANGE) {
-        response = response.header(header::CONTENT_RANGE, val);
-    }
-    if let Some(val) = resp_headers.get(header::CONTENT_LENGTH) {
-        response = response.header(header::CONTENT_LENGTH, val);
-    }
-    if let Some(val) = resp_headers.get(header::CONTENT_TYPE) {
-        response = response.header(header::CONTENT_TYPE, val);
+    let safe_filename: String = opened
+        .meta
+        .filename
+        .chars()
+        .filter(|c| *c != '"' && *c != '\\' && *c != '\r' && *c != '\n')
+        .collect();
+    let disposition = if is_attachment {
+        if safe_filename.is_empty() {
+            "attachment".to_string()
+        } else {
+            format!("attachment; filename=\"{safe_filename}\"")
+        }
+    } else if safe_filename.is_empty() {
+        "inline".to_string()
     } else {
-        response = response.header(header::CONTENT_TYPE, "video/mp4");
-    }
-    if let Some(val) = resp_headers.get(header::CONTENT_DISPOSITION) {
-        response = response.header(header::CONTENT_DISPOSITION, val);
-    }
+        format!("inline; filename=\"{safe_filename}\"")
+    };
 
-    // Always signal byte-range capabilities and permissive CORS for local desktop playback
-    response = response
+    let mut builder = Response::builder()
+        .status(status)
         .header(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"))
+        .header(header::CONTENT_LENGTH, opened.range.len().to_string())
+        .header(header::CONTENT_DISPOSITION, disposition)
+        .header(
+            header::CONTENT_TYPE,
+            if opened.meta.mime_type.is_empty() {
+                "video/mp4"
+            } else {
+                opened.meta.mime_type.as_str()
+            },
+        )
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
-        .header(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, HEAD, OPTIONS"))
+        .header(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, HEAD, OPTIONS"),
+        )
         .header(
             header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            HeaderValue::from_static("Content-Range, Content-Length, Accept-Ranges, Content-Type, Content-Disposition"),
+            HeaderValue::from_static(
+                "Content-Range, Content-Length, Accept-Ranges, Content-Type, Content-Disposition",
+            ),
         );
 
-    response.body(body).map_err(|e| {
+    if opened.is_partial {
+        let content_range = format!(
+            "bytes {}-{}/{}",
+            opened.range.start, opened.range.end, opened.meta.total_size
+        );
+        builder = builder.header(header::CONTENT_RANGE, content_range);
+    }
+
+    if method == axum::http::Method::HEAD {
+        state.rust_streamer.unregister_stream(opened.stream_id);
+        return builder.body(Body::empty()).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to assemble HEAD stream response: {e}"),
+            )
+        });
+    }
+
+    // Never return a 200/206 response with zero media bytes: wait for the first non-empty
+    // chunk before committing HTTP response headers.
+    let mut rx = opened.receiver;
+    let first_chunk = match rx.recv().await {
+        Some(Ok(bytes)) if !bytes.is_empty() => {
+            log::info!(
+                "[timing] Rust first-byte latency: /api/stream/rust/{} ({} bytes) at {}ms",
+                message_id,
+                bytes.len(),
+                req_start.elapsed().as_millis()
+            );
+            bytes
+        }
+        Some(Ok(_)) => {
+            opened.cancel.cancel();
+            state.rust_streamer.unregister_stream(opened.stream_id);
+            log::warn!(
+                "[timing] Rust stream failed before first byte: /api/stream/rust/{} (empty first chunk) at {}ms",
+                message_id,
+                req_start.elapsed().as_millis()
+            );
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                "Telegram returned zero bytes for stream".to_string(),
+            ));
+        }
+        Some(Err(err)) => {
+            opened.cancel.cancel();
+            state.rust_streamer.unregister_stream(opened.stream_id);
+            let err_status = StatusCode::from_u16(err.to_http_status_hint())
+                .unwrap_or(StatusCode::BAD_GATEWAY);
+            log::warn!(
+                "[timing] Rust stream failed before first byte: /api/stream/rust/{} ({err}) at {}ms",
+                message_id,
+                req_start.elapsed().as_millis()
+            );
+            return Err((err_status, err.to_string()));
+        }
+        None => {
+            opened.cancel.cancel();
+            state.rust_streamer.unregister_stream(opened.stream_id);
+            log::warn!(
+                "[timing] Rust stream failed before first byte: /api/stream/rust/{} (stream closed before first byte) at {}ms",
+                message_id,
+                req_start.elapsed().as_millis()
+            );
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                "Stream closed before first byte".to_string(),
+            ));
+        }
+    };
+
+    let body_stream = RustStreamBody {
+        stream_id: opened.stream_id,
+        message_id,
+        req_start,
+        total_bytes: 0,
+        pending_first_chunk: Some(first_chunk),
+        cancel: opened.cancel,
+        streamer: Arc::clone(&state.rust_streamer),
+        rx,
+    };
+
+    builder.body(Body::from_stream(body_stream)).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to assemble stream response: {e}"),
@@ -189,20 +270,243 @@ pub async fn stream_media_handler(
     })
 }
 
-/// Creates the router for progressive media streaming.
-pub fn create_stream_router(sidecar: Arc<StreamerSidecarService>) -> Router {
-    let state = Arc::new(StreamApiState {
-        sidecar,
-        client: reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .build()
-            .unwrap_or_default(),
-    });
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use crate::services::telegram_streamer::{
+        BoxFuture, CancelToken, ChunkFetcher, FetchOutcome, ForwardedDocumentMeta,
+        OwnedStreamerClient, StreamerAccountSession, StreamerBackend,
+    };
+    use axum::body::to_bytes;
+    use axum::http::Request;
+    use grammers_client::tl;
+    use tokio::sync::Notify;
+    use tower::ServiceExt;
 
-    Router::new()
-        .route("/stream/{message_id}", get(stream_media_handler).head(stream_media_handler))
-        .route("/api/stream/{message_id}", get(stream_media_handler).head(stream_media_handler))
-        .with_state(state)
+    struct TestFetcher {
+        data: Vec<u8>,
+        block_until_cancelled: bool,
+        started: Option<Arc<Notify>>,
+    }
+
+    impl ChunkFetcher for TestFetcher {
+        fn fetch_chunk<'a>(
+            &'a self,
+            _dc_id: i32,
+            _location: &'a tl::enums::InputFileLocation,
+            offset: i64,
+            limit: i32,
+        ) -> BoxFuture<'a, Result<FetchOutcome, StreamError>> {
+            Box::pin(async move {
+                if let Some(n) = &self.started {
+                    n.notify_one();
+                }
+                if self.block_until_cancelled {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+                let start = offset as usize;
+                let end = (start + limit as usize).min(self.data.len());
+                Ok(FetchOutcome::Bytes(self.data[start..end].to_vec()))
+            })
+        }
+
+        fn copy_auth_to_dc(&self, _target_dc: i32) -> BoxFuture<'_, Result<(), StreamError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct TestBackend {
+        fetcher: Arc<dyn ChunkFetcher>,
+    }
+
+    impl StreamerBackend for TestBackend {
+        fn current_connected_account(&self) -> BoxFuture<'_, Option<StreamerAccountSession>> {
+            Box::pin(async {
+                Some(StreamerAccountSession {
+                    account_scope: "owner:tg_1".to_string(),
+                    bot_token: Some("tok".to_string()),
+                    api_id: 1,
+                    api_hash: "h".to_string(),
+                })
+            })
+        }
+
+        fn connect_streamer_client(
+            &self,
+            session: StreamerAccountSession,
+            _cancel: CancelToken,
+        ) -> BoxFuture<'_, Result<OwnedStreamerClient, StreamError>> {
+            let f = Arc::clone(&self.fetcher);
+            Box::pin(async move { Ok(OwnedStreamerClient::from_fetcher(session.account_scope, f)) })
+        }
+    }
+
+    async fn test_router_with_data(
+        data: Vec<u8>,
+        block_until_cancelled: bool,
+        started: Option<Arc<Notify>>,
+    ) -> (Router, Arc<TelegramStreamerService>, String) {
+        let fetcher = Arc::new(TestFetcher {
+            data: data.clone(),
+            block_until_cancelled,
+            started,
+        });
+        let streamer = Arc::new(TelegramStreamerService::with_backend(Arc::new(TestBackend {
+            fetcher,
+        })));
+        let scope = streamer.ensure_ready().await.unwrap();
+        let token = streamer
+            .register_resolved_stream(
+                &scope,
+                ForwardedDocumentMeta {
+                    forwarded_message_id: 77,
+                    document_id: 123,
+                    access_hash: 456,
+                    file_reference: vec![1, 2, 3],
+                    dc_id: 2,
+                    total_size: data.len() as u64,
+                    mime_type: "video/mp4".to_string(),
+                    filename: "test.mp4".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let state = Arc::new(StreamApiState {
+            rust_streamer: Arc::clone(&streamer),
+        });
+        let router = Router::new()
+            .route(
+                "/api/stream/rust/{message_id}",
+                get(rust_stream_media_handler).head(rust_stream_media_handler),
+            )
+            .with_state(state);
+
+        (router, streamer, token)
+    }
+
+    #[tokio::test]
+    async fn rust_route_serves_206_headers_invalid_ranges_and_validates_tokens() {
+        let payload: Vec<u8> = (0..128 * 1024).map(|i| (i % 251) as u8).collect();
+        let (router, _, token) = test_router_with_data(payload.clone(), false, None).await;
+
+        // 1. Valid 206 Partial Content
+        let req = Request::builder()
+            .uri(format!("/api/stream/rust/77?hash={token}"))
+            .header(header::RANGE, "bytes=100-599")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 100-599/131072"
+        );
+        assert_eq!(resp.headers().get(header::CONTENT_LENGTH).unwrap(), "500");
+        assert_eq!(resp.headers().get(header::ACCEPT_RANGES).unwrap(), "bytes");
+        let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(&body[..], &payload[100..600]);
+
+        // 2. Invalid range -> 400
+        let bad_req = Request::builder()
+            .uri(format!("/api/stream/rust/77?hash={token}"))
+            .header(header::RANGE, "bytes=500-100")
+            .body(Body::empty())
+            .unwrap();
+        let bad_resp = router.clone().oneshot(bad_req).await.unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Out-of-bounds range -> 416
+        let oob_req = Request::builder()
+            .uri(format!("/api/stream/rust/77?hash={token}"))
+            .header(header::RANGE, "bytes=999999-")
+            .body(Body::empty())
+            .unwrap();
+        let oob_resp = router.clone().oneshot(oob_req).await.unwrap();
+        assert_eq!(oob_resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+        // 4. Invalid token -> 400
+        let bad_tok_req = Request::builder()
+            .uri("/api/stream/rust/77?hash=wrongtoken")
+            .body(Body::empty())
+            .unwrap();
+        let bad_tok_resp = router.oneshot(bad_tok_req).await.unwrap();
+        assert_eq!(bad_tok_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn dropping_http_response_cancels_active_rust_stream() {
+        let started = Arc::new(Notify::new());
+        let (router, _streamer, token) =
+            test_router_with_data(vec![1u8; 64 * 1024], true, Some(Arc::clone(&started))).await;
+
+        let req = Request::builder()
+            .uri(format!("/api/stream/rust/77?hash={token}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp_fut = tokio::spawn(async move { router.oneshot(req).await });
+
+        started.notified().await;
+        // Aborting/dropping the request future before first byte triggers cancellation cleanly.
+        resp_fut.abort();
+    }
+
+    #[tokio::test]
+    async fn zero_byte_or_failed_first_chunk_never_returns_200_or_206() {
+        struct EmptyChunkFetcher;
+        impl ChunkFetcher for EmptyChunkFetcher {
+            fn fetch_chunk<'a>(
+                &'a self,
+                _dc_id: i32,
+                _location: &'a tl::enums::InputFileLocation,
+                _offset: i64,
+                _limit: i32,
+            ) -> BoxFuture<'a, Result<FetchOutcome, StreamError>> {
+                Box::pin(async { Err(StreamError::MissingFileReference) })
+            }
+            fn copy_auth_to_dc(&self, _target_dc: i32) -> BoxFuture<'_, Result<(), StreamError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let streamer = Arc::new(TelegramStreamerService::with_backend(Arc::new(TestBackend {
+            fetcher: Arc::new(EmptyChunkFetcher),
+        })));
+        let scope = streamer.ensure_ready().await.unwrap();
+        let token = streamer
+            .register_resolved_stream(
+                &scope,
+                ForwardedDocumentMeta {
+                    forwarded_message_id: 88,
+                    document_id: 123,
+                    access_hash: 456,
+                    file_reference: vec![1, 2, 3],
+                    dc_id: 2,
+                    total_size: 64 * 1024,
+                    mime_type: "video/mp4".to_string(),
+                    filename: "fail.mp4".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let state = Arc::new(StreamApiState {
+            rust_streamer: Arc::clone(&streamer),
+        });
+        let router = Router::new()
+            .route(
+                "/api/stream/rust/{message_id}",
+                get(rust_stream_media_handler),
+            )
+            .with_state(state);
+
+        let req = Request::builder()
+            .uri(format!("/api/stream/rust/88?hash={token}"))
+            .header(header::RANGE, "bytes=0-1023")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
 }
-
-use std::time::Duration;

@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams, useLocation } from 'react-router-dom'
 import { X, Mail, Lock, User, AlertCircle, CheckCircle2, Loader2, ExternalLink, KeyRound, ArrowLeft } from 'lucide-react'
 import { formatSupabaseAuthError, getEmailRedirectUrl, useAuth } from '../context/AuthContext'
 import { supabase } from '../services/supabase'
+import { openExternalUrl } from '../utils/openExternalUrl'
 import './AuthModal.css'
 
 export default function AuthModal({ isOpen, onClose, required = false }) {
@@ -36,6 +37,8 @@ export default function AuthModal({ isOpen, onClose, required = false }) {
   const [resendLoading, setResendLoading] = useState(false)
   const [resendSent, setResendSent] = useState(false)
   const [resendError, setResendError] = useState('')
+  const [resetOpenError, setResetOpenError] = useState('')
+  const [openingEmailApp, setOpeningEmailApp] = useState(false)
   const [confirmLogoError, setConfirmLogoError] = useState(false)
   const [confirmWordmarkError, setConfirmWordmarkError] = useState(false)
 
@@ -80,6 +83,7 @@ export default function AuthModal({ isOpen, onClose, required = false }) {
       setResetEmailSentTo(null)
       setResendSent(false)
       setResendError('')
+      setResetOpenError('')
     }
   }, [isOpen, authModalTab])
 
@@ -135,6 +139,22 @@ export default function AuthModal({ isOpen, onClose, required = false }) {
       setResendError('Could not resend the confirmation email. Please try again.')
     } finally {
       setResendLoading(false)
+    }
+  }
+
+  const handleOpenEmailClient = async (targetEmail, setErrorFn) => {
+    if (!targetEmail || openingEmailApp) return
+    setOpeningEmailApp(true)
+    setErrorFn('')
+    try {
+      const isGmail = /@(?:gmail|googlemail)\./i.test(targetEmail)
+      const destination = isGmail ? 'https://mail.google.com' : `mailto:${targetEmail}`
+      const result = await openExternalUrl(destination, { allowMailto: true })
+      if (!result.ok) {
+        setErrorFn('We couldn’t open your browser or email app automatically. Please open it manually.')
+      }
+    } finally {
+      setOpeningEmailApp(false)
     }
   }
 
@@ -335,15 +355,11 @@ export default function AuthModal({ isOpen, onClose, required = false }) {
             </p>
 
             <div className="auth-confirm-actions">
-              <a
+              <button
+                type="button"
                 className="auth-confirm-primary"
-                href={
-                  /@(?:gmail|googlemail)\./i.test(unconfirmedEmail)
-                    ? 'https://mail.google.com'
-                    : `mailto:${unconfirmedEmail}`
-                }
-                target="_blank"
-                rel="noopener noreferrer"
+                disabled={openingEmailApp}
+                onClick={() => handleOpenEmailClient(unconfirmedEmail, setResendError)}
                 aria-label={
                   /@(?:gmail|googlemail)\./i.test(unconfirmedEmail)
                     ? 'Open Gmail'
@@ -356,7 +372,7 @@ export default function AuthModal({ isOpen, onClose, required = false }) {
                     ? 'Open Gmail'
                     : 'Open Email App'}
                 </span>
-              </a>
+              </button>
 
               <button
                 type="button"
@@ -422,15 +438,16 @@ export default function AuthModal({ isOpen, onClose, required = false }) {
             </p>
 
             <div className="auth-confirm-actions">
-              <a
+              <button
+                type="button"
                 className="auth-confirm-primary"
-                href={
+                disabled={openingEmailApp}
+                onClick={() => handleOpenEmailClient(resetEmailSentTo, setResetOpenError)}
+                aria-label={
                   /@(?:gmail|googlemail)\./i.test(resetEmailSentTo)
-                    ? 'https://mail.google.com'
-                    : `mailto:${resetEmailSentTo}`
+                    ? 'Open Gmail'
+                    : 'Open Email App'
                 }
-                target="_blank"
-                rel="noopener noreferrer"
               >
                 <ExternalLink size={16} aria-hidden="true" />
                 <span>
@@ -438,13 +455,21 @@ export default function AuthModal({ isOpen, onClose, required = false }) {
                     ? 'Open Gmail'
                     : 'Open Email App'}
                 </span>
-              </a>
+              </button>
+
+              {resetOpenError && (
+                <div className="auth-confirm-status auth-confirm-status--error" role="alert">
+                  <AlertCircle size={15} aria-hidden="true" />
+                  <span>{resetOpenError}</span>
+                </div>
+              )}
 
               <button
                 type="button"
                 className="auth-confirm-footer-btn"
                 onClick={() => {
                   setResetEmailSentTo(null)
+                  setResetOpenError('')
                   handleSwitchTab('signin')
                 }}
               >

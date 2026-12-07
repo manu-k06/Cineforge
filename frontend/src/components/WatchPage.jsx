@@ -1,4 +1,5 @@
 ﻿import React, { useState, useRef, useEffect, useCallback } from 'react'
+import { invoke, isTauri } from '@tauri-apps/api/core'
 import { useVlcPlayer } from '../hooks/useVlcPlayer'
 import playerStyles from '../stremio-ui/Player/Player.module.css'
 import {
@@ -25,6 +26,7 @@ import {
   Upload,
 } from 'lucide-react'
 import { formatBytes, parseMovieMetadata } from '../utils/helpers'
+import { shouldHideWatchCursor } from '../utils/cinemaCursor'
 import { getTitleDetailsMetadata, getSubtitleTracks, getTrendingMovies } from '../services/api'
 import { useWatchHistory } from '../context/WatchHistoryContext'
 
@@ -90,6 +92,9 @@ export default function WatchPage({
   const [tmdbData, setTmdbData] = useState(() => initialMetadata || group?.metadata || null)
   const [metadataError, setMetadataError] = useState(false)
   const [logoFailed, setLogoFailed] = useState(false)
+  const [hasFocusedControl, setHasFocusedControl] = useState(false)
+  const [isHoveringControls, setIsHoveringControls] = useState(false)
+  const [isWindowBlurred, setIsWindowBlurred] = useState(false)
 
   // Player Menus state ('subtitle' | 'audio' | 'ratio' | 'more' | null)
   const [subtitleTracks, setSubtitleTracks] = useState([])
@@ -168,6 +173,18 @@ export default function WatchPage({
     videoViewportRef,
     isSubtitleMenuOpen: Boolean(activeMenu),
   })
+
+  // Restore cursor immediately on app deactivation; recover cleanly on focus
+  useEffect(() => {
+    const onBlur = () => setIsWindowBlurred(true)
+    const onFocus = () => setIsWindowBlurred(false)
+    window.addEventListener('blur', onBlur)
+    window.addEventListener('focus', onFocus)
+    return () => {
+      window.removeEventListener('blur', onBlur)
+      window.removeEventListener('focus', onFocus)
+    }
+  }, [])
 
   // Periodic interval progress saving (every 10s during active playback)
   useEffect(() => {
@@ -456,6 +473,26 @@ export default function WatchPage({
     setActiveMenu((prev) => (prev === menuName ? null : menuName))
   }
   const showChrome = controlsVisible || Boolean(activeMenu) || isPreparingStream
+  const isCursorHidden = shouldHideWatchCursor({
+    isPlaying,
+    controlsVisible,
+    hasOpenModalOrMenu: Boolean(activeMenu),
+    isBuffering,
+    isLoading: isPreparingStream,
+    hasPlaybackError,
+    isReconnecting: isReconnecting || isWindowBlurred,
+    hasFocusedControl,
+    isHoveringControls,
+  })
+
+  // Synchronize cursor visibility with the native Win32 LibVLC host window (windowed & fullscreen)
+  useEffect(() => {
+    if (!isTauri()) return
+    invoke('vlc_set_cursor_hidden', { hidden: isCursorHidden }).catch(() => {})
+    return () => {
+      invoke('vlc_set_cursor_hidden', { hidden: false }).catch(() => {})
+    }
+  }, [isCursorHidden])
   const allExternalSubtitles = [...localSubtitles, ...subtitleTracks]
   const hasActiveSubtitle = Boolean(selectedTrackId) || selectedVlcSubId > 0
 
@@ -464,11 +501,31 @@ export default function WatchPage({
       {/* STREMIO-ADAPTED IMMERSIVE PLAYER OVERLAY (EMBEDDED LIBVLC) */}
       <div
         ref={playerContainerRef}
-        className={`${playerStyles['player-container']} ${isFullscreen ? playerStyles['fullscreen'] : ''}`}
+        className={`${playerStyles['player-container']} ${isFullscreen ? playerStyles['fullscreen'] : ''} ${
+          isCursorHidden ? `watch-cursor-hidden ${playerStyles['watch-cursor-hidden']}` : ''
+        }`}
         onMouseMove={handleMouseMove}
+        onFocusCapture={(e) => {
+          if (e.target && e.target !== e.currentTarget) {
+            setHasFocusedControl(true)
+          }
+        }}
+        onBlurCapture={() => {
+          setTimeout(() => {
+            const activeEl = document.activeElement
+            const container = playerContainerRef.current
+            if (!container || !activeEl || !container.contains(activeEl) || activeEl === container) {
+              setHasFocusedControl(false)
+            }
+          }, 0)
+        }}
       >
         {/* Top Overlay Bar: Back + Title + Year on left, Fullscreen on right */}
-        <div className={`${playerStyles['nav-bar-layer']} ${showChrome ? '' : playerStyles['hidden']}`}>
+        <div
+          className={`${playerStyles['nav-bar-layer']} ${showChrome ? '' : playerStyles['hidden']}`}
+          onMouseEnter={() => setIsHoveringControls(true)}
+          onMouseLeave={() => setIsHoveringControls(false)}
+        >
           <div className={playerStyles['nav-left']}>
             <button type="button" className={playerStyles['control-bar-button']} onClick={onBack} title="Back">
               <ArrowLeft size={20} />
@@ -534,7 +591,11 @@ export default function WatchPage({
         </div>
 
         {/* Stremio-inspired Bottom Control Bar */}
-        <div className={`${playerStyles['control-bar-layer']} ${controlsVisible || activeMenu ? '' : playerStyles['hidden']}`}>
+        <div
+          className={`${playerStyles['control-bar-layer']} ${controlsVisible || activeMenu ? '' : playerStyles['hidden']}`}
+          onMouseEnter={() => setIsHoveringControls(true)}
+          onMouseLeave={() => setIsHoveringControls(false)}
+        >
           {/* Cineforge Red Scrub Progress Bar */}
           <div className="scrub-container">
             <input

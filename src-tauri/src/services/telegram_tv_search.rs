@@ -7,14 +7,17 @@ use thiserror::Error;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::models::search::{
-    ChannelRequirement, SearchCandidate, SearchPaginationInfo, TvBotStepResponse,
-    TvEpisodesPollResponse, TvStepKind, TvStepOption, TvStepRequest,
+    ChannelGateResponse, ChannelRequirement, SearchCandidate, SearchPaginationInfo,
+    TvBotStepResponse, TvEpisodesPollResponse, TvStepKind, TvStepOption, TvStepRequest,
+};
+use crate::services::channel_gate::{
+    ChannelJoinErrorKind, ChannelJoiner, GateBoxFuture, GateResolution, RetryActionKind,
+    MAX_GATE_RETRIES,
 };
 use crate::services::sanitize::sanitize_movie_query;
 use crate::services::telegram_auth::{TelegramAuthService, TelegramBackendKind};
 use crate::services::telegram_delivery::{
-    extract_bot_chat_message, is_genuine_media_doc, BotChatMessage, JoinChannelOutcome,
-    TelegramDeliveryService,
+    extract_bot_chat_message, is_genuine_media_doc, BotChatMessage, TelegramDeliveryService,
 };
 use crate::services::telegram_search_parser::{
     detect_channel_requirement, detect_language, extract_pagination, parse_deep_link,
@@ -229,6 +232,7 @@ impl TelegramTvSearchService {
                     cursor_msg_id: step_msg_id,
                     pagination: None,
                     channel_requirement: None,
+                    channel_access: None,
                 })
             }
             TelegramBackendKind::Mtproto(mtproto) => {
@@ -365,6 +369,137 @@ impl TelegramTvSearchService {
                     }
                 }
 
+                // If the bot returned a channel-membership gate during TV search, auto-join & retry boundedly.
+                let mut tv_channel_access: Option<ChannelGateResponse> = None;
+                if let Some(gate) = parsed.channel_requirement.clone() {
+                    let gate_svc = self.delivery_service.channel_gate();
+                    if let Ok((expected_gen, account_scope)) = gate_svc.sync_account_scope().await {
+                        let mut current_gate = gate;
+                        let mut handled_gates = std::collections::HashSet::new();
+                        for attempt in 1..=MAX_GATE_RETRIES {
+                            let sig = format!(
+                                "{:?}|{:?}|{:?}",
+                                current_gate.all_channel_urls(),
+                                current_gate.retry_callback,
+                                current_gate.retry_start_payload
+                            );
+                            if !handled_gates.insert(sig) {
+                                let flow_id = gate_svc
+                                    .register_flow(
+                                        RetryActionKind::TvSearch {
+                                            query: clean_query.to_string(),
+                                            year: target_year,
+                                            media_type: target_media_type.map(ToString::to_string),
+                                        },
+                                        &account_scope,
+                                        expected_gen,
+                                    )
+                                    .await;
+                                tv_channel_access = Some(
+                                    gate_svc.build_exhausted_gate_response(&current_gate, Some(flow_id)),
+                                );
+                                break;
+                            }
+
+                            let res = resolve_gate_with_delivery(
+                                &self.delivery_service,
+                                &current_gate,
+                                expected_gen,
+                            )
+                            .await;
+                            match res {
+                                GateResolution::GateBlocked(mut blocked) => {
+                                    let flow_id = gate_svc
+                                        .register_flow(
+                                            RetryActionKind::TvSearch {
+                                                query: clean_query.to_string(),
+                                                year: target_year,
+                                                media_type: target_media_type
+                                                    .map(ToString::to_string),
+                                            },
+                                            &account_scope,
+                                            expected_gen,
+                                        )
+                                        .await;
+                                    blocked.flow_id = Some(flow_id);
+                                    tv_channel_access = Some(blocked);
+                                    break;
+                                }
+                                GateResolution::ReadyToRetry { .. } => {
+                                    let retry_pre_max =
+                                        fetch_latest_msg_id(&client, &bot_peer).await.max(msg.id as i64);
+                                    let retry_pre_edit = msg.edit_date;
+                                    let retry_pre_text = msg.text.clone();
+                                    if let Some(ref cb) = current_gate.retry_callback {
+                                        let _ = click_callback_button(&client, &bot_peer, msg.id, cb)
+                                            .await;
+                                    } else if let Some(ref payload) = current_gate.retry_start_payload {
+                                        let _ = start_bot_with_payload(&client, &bot_peer, payload)
+                                            .await;
+                                    } else {
+                                        let _ = send_text_message(
+                                            &client,
+                                            &bot_peer,
+                                            clean_query,
+                                        )
+                                        .await;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                                    let recent = fetch_history_messages(
+                                        &client,
+                                        &bot_peer,
+                                        12,
+                                        (msg.id as i64 - 1).max(0) as i32,
+                                    )
+                                    .await;
+                                    if let Some(updated) = recent
+                                        .iter()
+                                        .filter(|m| !m.out && (m.id as i64) > retry_pre_max)
+                                        .max_by_key(|m| m.id)
+                                        .cloned()
+                                        .or_else(|| {
+                                            recent.into_iter().find(|m| {
+                                                m.id == msg.id
+                                                    && (m.edit_date != retry_pre_edit
+                                                        || m.text != retry_pre_text)
+                                            })
+                                        })
+                                    {
+                                        msg = updated;
+                                        parsed = classify_step_message(&msg, &self.bot_username);
+                                        if let Some(next_gate) = parsed.channel_requirement.clone() {
+                                            current_gate = next_gate;
+                                            if attempt >= MAX_GATE_RETRIES {
+                                                let flow_id = gate_svc
+                                                    .register_flow(
+                                                        RetryActionKind::TvSearch {
+                                                            query: clean_query.to_string(),
+                                                            year: target_year,
+                                                            media_type: target_media_type
+                                                                .map(ToString::to_string),
+                                                        },
+                                                        &account_scope,
+                                                        expected_gen,
+                                                    )
+                                                    .await;
+                                                tv_channel_access = Some(
+                                                    gate_svc.build_exhausted_gate_response(
+                                                        &current_gate,
+                                                        Some(flow_id),
+                                                    ),
+                                                );
+                                            }
+                                            continue;
+                                        }
+                                        tv_channel_access = None;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let session = TvSearchSession {
                     tv_session_id: tv_session_id.clone(),
                     generation,
@@ -398,6 +533,7 @@ impl TelegramTvSearchService {
                     cursor_msg_id: msg.id as i64,
                     pagination: parsed.pagination,
                     channel_requirement: parsed.channel_requirement,
+                    channel_access: tv_channel_access,
                 })
             }
         }
@@ -445,6 +581,7 @@ impl TelegramTvSearchService {
                         cursor_msg_id: expected_step_msg_id,
                         pagination: None,
                         channel_requirement: None,
+                        channel_access: None,
                     })
                 } else if req.callback_data == "mock_s1" {
                     Ok(TvBotStepResponse {
@@ -463,6 +600,7 @@ impl TelegramTvSearchService {
                         cursor_msg_id: expected_step_msg_id,
                         pagination: None,
                         channel_requirement: None,
+                        channel_access: None,
                     })
                 } else {
                     let ep = SearchCandidate {
@@ -513,6 +651,7 @@ impl TelegramTvSearchService {
                         cursor_msg_id: 1001,
                         pagination: None,
                         channel_requirement: None,
+                        channel_access: None,
                     })
                 }
             }
@@ -597,10 +736,100 @@ impl TelegramTvSearchService {
                     }
                 }
 
-                // Case A: The bot edited the step card in-place (Language -> Season -> Quality)
+                // Case A: The bot edited the step card in-place (Language -> Season -> Quality, or FSub gate)
                 if new_msgs.is_empty() {
-                    if let Some(msg) = edited_msg {
-                        let parsed = classify_step_message(&msg, &bot_username);
+                    if let Some(mut msg) = edited_msg {
+                        let mut parsed = classify_step_message(&msg, &bot_username);
+                        let mut step_channel_access: Option<ChannelGateResponse> = None;
+                        if let Some(gate) = parsed.channel_requirement.clone() {
+                            let gate_svc = self.delivery_service.channel_gate();
+                            if let Ok((expected_gen, account_scope)) =
+                                gate_svc.sync_account_scope().await
+                            {
+                                match resolve_gate_with_delivery(
+                                    &self.delivery_service,
+                                    &gate,
+                                    expected_gen,
+                                )
+                                .await
+                                {
+                                    GateResolution::GateBlocked(mut blocked) => {
+                                        let flow_id = gate_svc
+                                            .register_flow(
+                                                RetryActionKind::TvStep {
+                                                    tv_session_id: req.tv_session_id.clone(),
+                                                    step_message_id: expected_step_msg_id,
+                                                    callback_data: req.callback_data.clone(),
+                                                },
+                                                &account_scope,
+                                                expected_gen,
+                                            )
+                                            .await;
+                                        blocked.flow_id = Some(flow_id);
+                                        step_channel_access = Some(blocked);
+                                    }
+                                    GateResolution::ReadyToRetry { .. } => {
+                                        if let Some(ref cb) = gate.retry_callback {
+                                            let _ = click_callback_button(
+                                                &client,
+                                                &bot_peer,
+                                                msg.id,
+                                                cb,
+                                            )
+                                            .await;
+                                        } else if let Some(ref payload) = gate.retry_start_payload {
+                                            let _ = start_bot_with_payload(
+                                                &client,
+                                                &bot_peer,
+                                                payload,
+                                            )
+                                            .await;
+                                        } else {
+                                            let _ = click_callback_button(
+                                                &client,
+                                                &bot_peer,
+                                                expected_step_msg_id as i32,
+                                                &req.callback_data,
+                                            )
+                                            .await;
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(800)).await;
+                                        let recent = fetch_history_messages(
+                                            &client,
+                                            &bot_peer,
+                                            20,
+                                            history_floor_id,
+                                        )
+                                        .await;
+                                        if let Some(updated) =
+                                            recent.into_iter().find(|m| m.id == msg.id)
+                                        {
+                                            msg = updated;
+                                            parsed = classify_step_message(&msg, &bot_username);
+                                        }
+                                        if let Some(ref still_gate) = parsed.channel_requirement {
+                                            let flow_id = gate_svc
+                                                .register_flow(
+                                                    RetryActionKind::TvStep {
+                                                        tv_session_id: req.tv_session_id.clone(),
+                                                        step_message_id: expected_step_msg_id,
+                                                        callback_data: req.callback_data.clone(),
+                                                    },
+                                                    &account_scope,
+                                                    expected_gen,
+                                                )
+                                                .await;
+                                            step_channel_access = Some(
+                                                gate_svc.build_exhausted_gate_response(
+                                                    still_gate,
+                                                    Some(flow_id),
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         let mut sessions = self.sessions.write().await;
                         if let Some(s) = sessions.get_mut(&req.tv_session_id) {
                             s.step_message_id = msg.id as i64;
@@ -620,50 +849,126 @@ impl TelegramTvSearchService {
                             cursor_msg_id: pre_max_id,
                             pagination: parsed.pagination,
                             channel_requirement: parsed.channel_requirement,
+                            channel_access: step_channel_access,
                         });
                     }
                 }
 
                 // Case B: New messages arrived (FSub gate and/or episode media files)
-                let mut gate_req: Option<ChannelRequirement> = None;
+                let mut gate_req: Option<(i32, ChannelRequirement)> = None;
                 for m in new_msgs.iter().rev() {
                     if let Some(req_gate) =
                         detect_channel_requirement(&m.text, &m.buttons, Some(&bot_username))
                     {
-                        gate_req = Some(req_gate);
+                        gate_req = Some((m.id, req_gate));
                         break;
                     }
                 }
 
-                if let Some(gate) = gate_req {
-                    let mut all_joined = true;
-                    for url in gate.all_channel_urls() {
-                        match self.delivery_service.join_channel_from_url(&url).await {
-                            Ok(JoinChannelOutcome::JoinedPublic(_))
-                            | Ok(JoinChannelOutcome::JoinedPrivate(_))
-                            | Ok(JoinChannelOutcome::AlreadyParticipant) => {}
-                            _ => {
-                                all_joined = false;
-                                break;
-                            }
-                        }
-                    }
+                if let Some((gate_msg_id, gate)) = gate_req {
+                    let gate_svc = self.delivery_service.channel_gate();
+                    let (expected_gen, account_scope) = gate_svc
+                        .sync_account_scope()
+                        .await
+                        .map_err(|_| TelegramTvSearchError::NotConnected)?;
+                    let mut current_gate = gate;
+                    let mut current_gate_msg_id = gate_msg_id;
+                    let mut handled_gates = std::collections::HashSet::new();
 
-                    if all_joined {
-                        tokio::time::sleep(Duration::from_millis(1200)).await;
-                        if let Some(ref retry_cb) = gate.retry_callback {
-                            if let Some(gate_msg) = new_msgs.iter().find(|m| {
-                                detect_channel_requirement(&m.text, &m.buttons, Some(&bot_username))
-                                    .is_some()
-                            }) {
-                                let _ = click_callback_button(
-                                    &client,
-                                    &bot_peer,
-                                    gate_msg.id,
-                                    retry_cb,
+                    for attempt in 1..=MAX_GATE_RETRIES {
+                        let sig = format!(
+                            "{:?}|{:?}|{:?}",
+                            current_gate.all_channel_urls(),
+                            current_gate.retry_callback,
+                            current_gate.retry_start_payload
+                        );
+                        if !handled_gates.insert(sig) {
+                            let flow_id = gate_svc
+                                .register_flow(
+                                    RetryActionKind::TvStep {
+                                        tv_session_id: req.tv_session_id.clone(),
+                                        step_message_id: expected_step_msg_id,
+                                        callback_data: req.callback_data.clone(),
+                                    },
+                                    &account_scope,
+                                    expected_gen,
                                 )
                                 .await;
-                                tokio::time::sleep(Duration::from_millis(500)).await;
+                            let resp = gate_svc
+                                .build_exhausted_gate_response(&current_gate, Some(flow_id));
+                            return Ok(TvBotStepResponse {
+                                tv_session_id: req.tv_session_id.clone(),
+                                step: TvStepKind::Episodes,
+                                step_message_id: expected_step_msg_id,
+                                prompt: resp.message.clone(),
+                                options: vec![],
+                                episodes: vec![],
+                                episodes_pending: false,
+                                episodes_partial: false,
+                                cursor_msg_id: pre_max_id,
+                                pagination: None,
+                                channel_requirement: Some(current_gate),
+                                channel_access: Some(resp),
+                            });
+                        }
+
+                        match resolve_gate_with_delivery(
+                            &self.delivery_service,
+                            &current_gate,
+                            expected_gen,
+                        )
+                        .await
+                        {
+                            GateResolution::GateBlocked(mut blocked) => {
+                                let flow_id = gate_svc
+                                    .register_flow(
+                                        RetryActionKind::TvStep {
+                                            tv_session_id: req.tv_session_id.clone(),
+                                            step_message_id: expected_step_msg_id,
+                                            callback_data: req.callback_data.clone(),
+                                        },
+                                        &account_scope,
+                                        expected_gen,
+                                    )
+                                    .await;
+                                blocked.flow_id = Some(flow_id);
+                                return Ok(TvBotStepResponse {
+                                    tv_session_id: req.tv_session_id.clone(),
+                                    step: TvStepKind::Episodes,
+                                    step_message_id: expected_step_msg_id,
+                                    prompt: blocked.message.clone(),
+                                    options: vec![],
+                                    episodes: vec![],
+                                    episodes_pending: false,
+                                    episodes_partial: false,
+                                    cursor_msg_id: pre_max_id,
+                                    pagination: None,
+                                    channel_requirement: Some(current_gate),
+                                    channel_access: Some(blocked),
+                                });
+                            }
+                            GateResolution::ReadyToRetry { .. } => {
+                                if let Some(ref retry_cb) = current_gate.retry_callback {
+                                    let _ = click_callback_button(
+                                        &client,
+                                        &bot_peer,
+                                        current_gate_msg_id,
+                                        retry_cb,
+                                    )
+                                    .await;
+                                } else if let Some(ref payload) = current_gate.retry_start_payload {
+                                    let _ = start_bot_with_payload(&client, &bot_peer, payload)
+                                        .await;
+                                } else {
+                                    let _ = click_callback_button(
+                                        &client,
+                                        &bot_peer,
+                                        expected_step_msg_id as i32,
+                                        &req.callback_data,
+                                    )
+                                    .await;
+                                }
+                                tokio::time::sleep(Duration::from_millis(800)).await;
                                 new_msgs = fetch_history_messages(
                                     &client,
                                     &bot_peer,
@@ -671,23 +976,54 @@ impl TelegramTvSearchService {
                                     pre_max_id as i32,
                                 )
                                 .await;
+                                if let Some((next_id, next_gate)) =
+                                    new_msgs.iter().rev().find_map(|m| {
+                                        detect_channel_requirement(
+                                            &m.text,
+                                            &m.buttons,
+                                            Some(&bot_username),
+                                        )
+                                        .map(|g| (m.id, g))
+                                    })
+                                {
+                                    current_gate = next_gate;
+                                    current_gate_msg_id = next_id;
+                                    if attempt >= MAX_GATE_RETRIES {
+                                        let flow_id = gate_svc
+                                            .register_flow(
+                                                RetryActionKind::TvStep {
+                                                    tv_session_id: req.tv_session_id.clone(),
+                                                    step_message_id: expected_step_msg_id,
+                                                    callback_data: req.callback_data.clone(),
+                                                },
+                                                &account_scope,
+                                                expected_gen,
+                                            )
+                                            .await;
+                                        let resp = gate_svc.build_exhausted_gate_response(
+                                            &current_gate,
+                                            Some(flow_id),
+                                        );
+                                        return Ok(TvBotStepResponse {
+                                            tv_session_id: req.tv_session_id.clone(),
+                                            step: TvStepKind::Episodes,
+                                            step_message_id: expected_step_msg_id,
+                                            prompt: resp.message.clone(),
+                                            options: vec![],
+                                            episodes: vec![],
+                                            episodes_pending: false,
+                                            episodes_partial: false,
+                                            cursor_msg_id: pre_max_id,
+                                            pagination: None,
+                                            channel_requirement: Some(current_gate),
+                                            channel_access: Some(resp),
+                                        });
+                                    }
+                                    continue;
+                                }
+                                break;
                             }
                         }
-                    } else {
-                        return Ok(TvBotStepResponse {
-                            tv_session_id: req.tv_session_id.clone(),
-                            step: TvStepKind::Episodes,
-                            step_message_id: expected_step_msg_id,
-                            prompt: "Join the required Telegram channel to receive episode files."
-                                .to_string(),
-                            options: vec![],
-                            episodes: vec![],
-                            episodes_pending: false,
-                            episodes_partial: false,
-                            cursor_msg_id: pre_max_id,
-                            pagination: None,
-                            channel_requirement: Some(gate),
-                        });
                     }
                 }
 
@@ -726,6 +1062,7 @@ impl TelegramTvSearchService {
                             cursor_msg_id: menu_msg_id,
                             pagination: menu_step.pagination,
                             channel_requirement: menu_step.channel_requirement,
+                            channel_access: None,
                         });
                     }
                 }
@@ -768,6 +1105,7 @@ impl TelegramTvSearchService {
                     cursor_msg_id: max_seen_id.max(pre_max_id),
                     pagination,
                     channel_requirement: None,
+                    channel_access: None,
                 })
             }
         }
@@ -806,6 +1144,7 @@ impl TelegramTvSearchService {
                 cursor_msg_id: cursor_id,
                 pagination: None,
                 channel_requirement: None,
+                channel_access: None,
             });
         }
 
@@ -824,9 +1163,92 @@ impl TelegramTvSearchService {
             .map_err(TelegramTvSearchError::General)?;
         let bot_peer = resolve_bot_peer(&client, &bot_username).await?;
 
-        let msgs = fetch_history_messages(&client, &bot_peer, 30, cursor_id as i32).await;
-        let (new_episodes, max_seen_id, pagination) =
+        let mut msgs = fetch_history_messages(&client, &bot_peer, 30, cursor_id as i32).await;
+        let (mut new_episodes, mut max_seen_id, mut pagination) =
             collect_episodes_from_messages(&msgs, cursor_id, &bot_username);
+
+        // If episode polling encountered an FSub gate with no episodes yet, resolve & retry boundedly.
+        let mut poll_channel_req: Option<ChannelRequirement> = None;
+        let mut poll_channel_access: Option<ChannelGateResponse> = None;
+        if new_episodes.is_empty() {
+            if let Some((gate_msg_id, gate)) = msgs.iter().rev().find_map(|m| {
+                if m.out || (m.id as i64) <= cursor_id {
+                    return None;
+                }
+                detect_channel_requirement(&m.text, &m.buttons, Some(&bot_username))
+                    .map(|g| (m.id, g))
+            }) {
+                let gate_svc = self.delivery_service.channel_gate();
+                if let Ok((expected_gen, account_scope)) = gate_svc.sync_account_scope().await {
+                    match resolve_gate_with_delivery(&self.delivery_service, &gate, expected_gen)
+                        .await
+                    {
+                        GateResolution::GateBlocked(mut blocked) => {
+                            let flow_id = gate_svc
+                                .register_flow(
+                                    RetryActionKind::TvEpisodes {
+                                        tv_session_id: tv_session_id.to_string(),
+                                    },
+                                    &account_scope,
+                                    expected_gen,
+                                )
+                                .await;
+                            blocked.flow_id = Some(flow_id);
+                            poll_channel_req = Some(gate);
+                            poll_channel_access = Some(blocked);
+                        }
+                        GateResolution::ReadyToRetry { .. } => {
+                            if let Some(ref cb) = gate.retry_callback {
+                                let _ =
+                                    click_callback_button(&client, &bot_peer, gate_msg_id, cb)
+                                        .await;
+                            } else if let Some(ref payload) = gate.retry_start_payload {
+                                let _ = start_bot_with_payload(&client, &bot_peer, payload).await;
+                            }
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                            msgs = fetch_history_messages(&client, &bot_peer, 30, cursor_id as i32)
+                                .await;
+                            let (ep2, max2, pag2) =
+                                collect_episodes_from_messages(&msgs, cursor_id, &bot_username);
+                            new_episodes = ep2;
+                            max_seen_id = max_seen_id.max(max2);
+                            if pag2.is_some() {
+                                pagination = pag2;
+                            }
+                            if new_episodes.is_empty() {
+                                if let Some(still_gate) = msgs.iter().rev().find_map(|m| {
+                                    if m.out || (m.id as i64) <= cursor_id {
+                                        return None;
+                                    }
+                                    detect_channel_requirement(
+                                        &m.text,
+                                        &m.buttons,
+                                        Some(&bot_username),
+                                    )
+                                }) {
+                                    let flow_id = gate_svc
+                                        .register_flow(
+                                            RetryActionKind::TvEpisodes {
+                                                tv_session_id: tv_session_id.to_string(),
+                                            },
+                                            &account_scope,
+                                            expected_gen,
+                                        )
+                                        .await;
+                                    poll_channel_access = Some(
+                                        gate_svc.build_exhausted_gate_response(
+                                            &still_gate,
+                                            Some(flow_id),
+                                        ),
+                                    );
+                                    poll_channel_req = Some(still_gate);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let now = Instant::now();
         let mut sessions = self.sessions.write().await;
@@ -859,7 +1281,11 @@ impl TelegramTvSearchService {
         let settled = effective_last
             .is_some_and(|t| now.saturating_duration_since(t) >= EPISODE_QUIET_WINDOW);
 
-        let episodes_pending = !(timed_out || settled);
+        let episodes_pending = if poll_channel_access.is_some() {
+            false
+        } else {
+            !(timed_out || settled)
+        };
         let episodes_partial = timed_out && !s.saved_episodes.is_empty();
         if !episodes_pending {
             s.collecting_episodes = false;
@@ -872,9 +1298,39 @@ impl TelegramTvSearchService {
             episodes_partial,
             cursor_msg_id: s.episode_cursor_id,
             pagination: s.pagination.clone(),
-            channel_requirement: None,
+            channel_requirement: poll_channel_req,
+            channel_access: poll_channel_access,
         })
     }
+}
+
+async fn resolve_gate_with_delivery(
+    delivery: &TelegramDeliveryService,
+    gate: &ChannelRequirement,
+    expected_gen: u64,
+) -> GateResolution {
+    struct DeliveryJoiner<'a>(&'a TelegramDeliveryService);
+    impl ChannelJoiner for DeliveryJoiner<'_> {
+        fn join_channel<'a>(
+            &'a mut self,
+            url: &'a str,
+        ) -> GateBoxFuture<
+            'a,
+            Result<crate::services::channel_gate::JoinChannelOutcome, ChannelJoinErrorKind>,
+        > {
+            Box::pin(async move { self.0.join_channel_kind(url).await })
+        }
+        fn sleep_ms<'a>(&'a mut self, ms: u64) -> GateBoxFuture<'a, ()> {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            })
+        }
+    }
+    let mut joiner = DeliveryJoiner(delivery);
+    delivery
+        .channel_gate()
+        .resolve_gate_targets(gate, &mut joiner, expected_gen)
+        .await
 }
 
 pub(crate) struct ClassifiedStep {
@@ -1469,11 +1925,9 @@ fn extract_tl_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::streamer_sidecar::StreamerSidecarService;
     use crate::services::telegram_delivery::BotMediaDoc;
 
     fn make_mock_tv_service() -> TelegramTvSearchService {
-        let sidecar = Arc::new(StreamerSidecarService::new_mock(59199));
         let user = crate::models::telegram::TelegramUserInfo {
             id: 12345,
             first_name: "Tester".to_string(),
@@ -1485,7 +1939,6 @@ mod tests {
         let auth = Arc::new(TelegramAuthService::new_mock_connected(user));
         let delivery = Arc::new(TelegramDeliveryService::new_with_mock(
             Arc::clone(&auth),
-            sidecar,
         ));
         TelegramTvSearchService::new(auth, delivery)
     }

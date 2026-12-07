@@ -5,10 +5,16 @@ use std::time::Duration;
 use thiserror::Error;
 
 use crate::models::search::{
-    ChannelRequirement, SearchPaginationInfo, SearchResponse,
-    SearchSuggestionItem, SearchSuggestionsResponse, SelectedResultRequest, SelectedResultResponse,
+    ChannelAccessStatus, ChannelGateResponse, ChannelRequirement, SearchPaginationInfo,
+    SearchResponse, SearchSuggestionItem, SearchSuggestionsResponse, SelectedResultRequest,
+    SelectedResultResponse,
+};
+use crate::services::channel_gate::{
+    build_safe_channels_from_req, ChannelJoinErrorKind, ChannelJoiner, GateBoxFuture,
+    GateResolution, JoinChannelOutcome, RetryActionKind, MAX_GATE_RETRIES,
 };
 use crate::services::telegram_auth::{TelegramAuthService, TelegramBackendKind};
+use crate::services::telegram_delivery::TelegramDeliveryService;
 use crate::services::telegram_search_parser::{
     parse_bot_response, parse_deep_link, RawBotMessage, RawInlineButton,
 };
@@ -73,12 +79,35 @@ impl TelegramSearchService {
         Arc::clone(&self.auth_service)
     }
 
+    /// Primary search executor with centralized FSub auto-join & bounded retry.
+    pub async fn search_movies_with_gate(
+        &self,
+        query: &str,
+        page: i64,
+        max_pages: i64,
+        delivery_service: &TelegramDeliveryService,
+    ) -> Result<SearchResponse, TelegramSearchError> {
+        self.search_movies_internal(query, page, max_pages, Some(delivery_service))
+            .await
+    }
+
     /// Primary search executor: sends query to the configured bot and parses candidates.
     pub async fn search_movies(
         &self,
         query: &str,
         page: i64,
         max_pages: i64,
+    ) -> Result<SearchResponse, TelegramSearchError> {
+        self.search_movies_internal(query, page, max_pages, None)
+            .await
+    }
+
+    async fn search_movies_internal(
+        &self,
+        query: &str,
+        page: i64,
+        max_pages: i64,
+        delivery_service: Option<&TelegramDeliveryService>,
     ) -> Result<SearchResponse, TelegramSearchError> {
         let clean_query = query.trim();
         if clean_query.is_empty() {
@@ -88,6 +117,7 @@ impl TelegramSearchService {
                 title_groups: HashMap::new(),
                 pagination: Some(SearchPaginationInfo::default()),
                 channel_requirement: None,
+                channel_access: None,
                 metadata_enrichment: HashMap::new(),
                 is_cached: false,
                 error: None,
@@ -106,7 +136,8 @@ impl TelegramSearchService {
                 self.mock_search_movies(mock, clean_query, page, max_pages).await
             }
             TelegramBackendKind::Mtproto(mtproto) => {
-                self.mtproto_search_movies(mtproto, clean_query, page, max_pages).await
+                self.mtproto_search_movies(mtproto, clean_query, page, max_pages, delivery_service)
+                    .await
             }
         }
     }
@@ -279,6 +310,7 @@ impl TelegramSearchService {
                     source_message_id: Some(100),
                 }),
                 channel_requirement: None,
+                channel_access: None,
                 metadata_enrichment: HashMap::new(),
                 is_cached: false,
                 error: None,
@@ -295,12 +327,26 @@ impl TelegramSearchService {
                 retry_callback: None,
                 retry_start_payload: None,
             };
+            let gate_resp = ChannelGateResponse {
+                status: ChannelAccessStatus::ChannelAccessRequired,
+                channels: build_safe_channels_from_req(
+                    &req,
+                    ChannelAccessStatus::ChannelAccessRequired,
+                    false,
+                ),
+                retry_available: true,
+                approval_required: false,
+                message: "Join the required Telegram channel to continue.".to_string(),
+                flow_id: None,
+                retry_after_seconds: None,
+            };
             return Ok(SearchResponse {
                 query: query.to_string(),
                 candidates: Vec::new(),
                 title_groups: HashMap::new(),
                 pagination: None,
                 channel_requirement: Some(req),
+                channel_access: Some(gate_resp),
                 metadata_enrichment: HashMap::new(),
                 is_cached: false,
                 error: None,
@@ -395,6 +441,7 @@ impl TelegramSearchService {
             title_groups,
             pagination: Some(pagination),
             channel_requirement: channel_req,
+            channel_access: None,
             metadata_enrichment: HashMap::new(),
             is_cached: false,
             error: None,
@@ -407,7 +454,8 @@ impl TelegramSearchService {
         mtproto: &crate::services::telegram_auth::MtprotoTelegramBackend,
         query: &str,
         page: i64,
-        _max_pages: i64,
+        max_pages: i64,
+        delivery_service: Option<&TelegramDeliveryService>,
     ) -> Result<SearchResponse, TelegramSearchError> {
         let my_seq = self.search_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let client = mtproto.get_client().await.map_err(TelegramSearchError::General)?;
@@ -423,7 +471,14 @@ impl TelegramSearchService {
             let client_ref = &client;
             async move {
                 let res = self
-                    .mtproto_search_single_bot(client_ref, bot_name, query, page, my_seq)
+                    .mtproto_search_single_bot(
+                        client_ref,
+                        bot_name,
+                        query,
+                        page,
+                        my_seq,
+                        delivery_service,
+                    )
                     .await;
                 (bot_name.as_str(), res)
             }
@@ -435,7 +490,33 @@ impl TelegramSearchService {
             .map(|d| d.as_nanos() as u64 ^ my_seq)
             .unwrap_or(my_seq);
 
-        combine_bot_search_results(query, bot_results, shuffle_seed)
+        let mut combined = combine_bot_search_results(query, bot_results, shuffle_seed)?;
+        if combined.candidates.is_empty() {
+            if let (Some(delivery), Some(ref mut gate_resp)) =
+                (delivery_service, combined.channel_access.as_mut())
+            {
+                if gate_resp.flow_id.is_none() {
+                    if let Ok((expected_gen, scope)) =
+                        delivery.channel_gate().sync_account_scope().await
+                    {
+                        let flow_id = delivery
+                            .channel_gate()
+                            .register_flow(
+                                RetryActionKind::MovieSearch {
+                                    query: query.to_string(),
+                                    page,
+                                    max_pages,
+                                },
+                                &scope,
+                                expected_gen,
+                            )
+                            .await;
+                        gate_resp.flow_id = Some(flow_id);
+                    }
+                }
+            }
+        }
+        Ok(combined)
     }
 
     async fn mtproto_search_single_bot(
@@ -445,6 +526,7 @@ impl TelegramSearchService {
         query: &str,
         page: i64,
         my_seq: u64,
+        delivery_service: Option<&TelegramDeliveryService>,
     ) -> Result<SearchResponse, TelegramSearchError> {
         let bot_username = bot_username.to_string();
         log::info!(
@@ -642,7 +724,7 @@ impl TelegramSearchService {
             }
         }
 
-        let outcome = match final_outcome {
+        let mut outcome = match final_outcome {
             Some(o) => o,
             None => {
                 log::warn!(
@@ -653,12 +735,229 @@ impl TelegramSearchService {
             }
         };
 
+        let mut channel_access: Option<ChannelGateResponse> = None;
+
+        // 4. Centralized FSub auto-join & bounded retry if search returned a channel gate
+        if outcome.candidates.is_empty() {
+            if let (Some(gate), Some(delivery)) = (outcome.channel_requirement.clone(), delivery_service) {
+                let gate_svc = delivery.channel_gate();
+                if let Ok((expected_gen, account_scope)) = gate_svc.sync_account_scope().await {
+                    let action_lock = gate_svc
+                        .acquire_action_lock(&format!(
+                            "movie_search:{}:{}:{}",
+                            bot_username,
+                            query.to_ascii_lowercase(),
+                            account_scope
+                        ))
+                        .await;
+                    let _action_guard = action_lock.lock().await;
+
+                    struct DeliveryJoiner<'a>(&'a TelegramDeliveryService);
+                    impl ChannelJoiner for DeliveryJoiner<'_> {
+                        fn join_channel<'a>(
+                            &'a mut self,
+                            url: &'a str,
+                        ) -> GateBoxFuture<'a, Result<JoinChannelOutcome, ChannelJoinErrorKind>> {
+                            Box::pin(async move { self.0.join_channel_kind(url).await })
+                        }
+                        fn sleep_ms<'a>(&'a mut self, ms: u64) -> GateBoxFuture<'a, ()> {
+                            Box::pin(async move {
+                                tokio::time::sleep(Duration::from_millis(ms)).await;
+                            })
+                        }
+                    }
+
+                    let mut handled_gates: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    let mut current_gate = gate;
+                    let mut current_msg_id = outcome.message_id;
+
+                    for attempt in 1..=MAX_GATE_RETRIES {
+                        let gate_sig = format!(
+                            "{:?}|{:?}|{:?}",
+                            current_gate.all_channel_urls(),
+                            current_gate.retry_callback,
+                            current_gate.retry_start_payload
+                        );
+                        if !handled_gates.insert(gate_sig) {
+                            channel_access =
+                                Some(gate_svc.build_exhausted_gate_response(&current_gate, None));
+                            break;
+                        }
+
+                        let mut joiner = DeliveryJoiner(delivery);
+                        match gate_svc
+                            .resolve_gate_targets(&current_gate, &mut joiner, expected_gen)
+                            .await
+                        {
+                            GateResolution::GateBlocked(blocked) => {
+                                channel_access = Some(blocked);
+                                break;
+                            }
+                            GateResolution::ReadyToRetry { .. } => {}
+                        }
+
+                        // Retry using callback button, /start payload, or re-sending the search query
+                        let retry_min_id = current_msg_id.max(min_msg_id);
+                        let mut retry_sent_id = None;
+                        if let Some(ref cb) = current_gate.retry_callback {
+                            let cb_req = grammers_tl_types::functions::messages::GetBotCallbackAnswer {
+                                game: false,
+                                peer: bot_peer.clone(),
+                                msg_id: current_msg_id as i32,
+                                data: Some(cb.as_bytes().to_vec()),
+                                password: None,
+                            };
+                            let _ = client.invoke(&cb_req).await;
+                        } else if let Some(ref payload) = current_gate.retry_start_payload {
+                            let rand_id = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                .as_nanos() as i64;
+                            let start_req = grammers_tl_types::functions::messages::StartBot {
+                                bot: match &bot_peer {
+                                    grammers_tl_types::enums::InputPeer::User(u) => {
+                                        grammers_tl_types::enums::InputUser::User(
+                                            grammers_tl_types::types::InputUser {
+                                                user_id: u.user_id,
+                                                access_hash: u.access_hash,
+                                            },
+                                        )
+                                    }
+                                    _ => grammers_tl_types::enums::InputUser::Empty,
+                                },
+                                peer: bot_peer.clone(),
+                                random_id: rand_id,
+                                start_param: payload.clone(),
+                            };
+                            if let Ok(up) = client.invoke(&start_req).await {
+                                retry_sent_id = extract_sent_message_id(&up);
+                            }
+                        } else {
+                            let rand_id = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                .as_nanos() as i64;
+                            let resend_req = grammers_tl_types::functions::messages::SendMessage {
+                                no_webpage: true,
+                                silent: false,
+                                background: false,
+                                clear_draft: false,
+                                noforwards: false,
+                                update_stickersets_order: false,
+                                invert_media: false,
+                                allow_paid_floodskip: false,
+                                peer: bot_peer.clone(),
+                                reply_to: None,
+                                message: query.to_string(),
+                                random_id: rand_id,
+                                reply_markup: None,
+                                entities: None,
+                                schedule_date: None,
+                                schedule_repeat_period: None,
+                                send_as: None,
+                                quick_reply_shortcut: None,
+                                effect: None,
+                                allow_paid_stars: None,
+                                suggested_post: None,
+                                rich_message: None,
+                            };
+                            if let Ok(up) = client.invoke(&resend_req).await {
+                                retry_sent_id = extract_sent_message_id(&up);
+                            }
+                        }
+
+                        // Poll briefly for updated search results after joining
+                        let retry_poll_start = std::time::Instant::now();
+                        let mut retry_poll_state = SearchPollState::new(Duration::from_secs(4));
+                        let mut retry_outcome: Option<ParsedBotOutcome> = None;
+                        while retry_poll_start.elapsed() < Duration::from_secs(10) {
+                            if self.search_seq.load(Ordering::SeqCst) != my_seq
+                                || gate_svc.current_generation() != expected_gen
+                            {
+                                return Err(TelegramSearchError::General(
+                                    "Search superseded or session changed".to_string(),
+                                ));
+                            }
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                            let hist_req = grammers_tl_types::functions::messages::GetHistory {
+                                peer: bot_peer.clone(),
+                                offset_id: 0,
+                                offset_date: 0,
+                                add_offset: 0,
+                                limit: 8,
+                                max_id: 0,
+                                min_id: 0,
+                                hash: 0,
+                            };
+                            if let Ok(hist) = client.invoke(&hist_req).await {
+                                let raw_incoming: Vec<IncomingBotMessage> =
+                                    extract_messages_from_history(hist)
+                                        .into_iter()
+                                        .filter_map(|m| match m {
+                                            grammers_tl_types::enums::Message::Message(msg)
+                                                if !msg.out =>
+                                            {
+                                                Some(raw_message_from_tl(msg))
+                                            }
+                                            _ => None,
+                                        })
+                                        .collect();
+                                let eval = evaluate_incoming_messages(
+                                    &raw_incoming,
+                                    retry_min_id,
+                                    retry_sent_id,
+                                    &bot_username,
+                                    page,
+                                );
+                                match retry_poll_state.on_poll(eval, retry_poll_start.elapsed()) {
+                                    PollDecision::ReturnCandidates(o) => {
+                                        retry_outcome = Some(o);
+                                        break;
+                                    }
+                                    PollDecision::ReturnFallback(o) => {
+                                        retry_outcome = Some(o);
+                                        break;
+                                    }
+                                    PollDecision::WaitMore => {}
+                                }
+                            }
+                        }
+
+                        if let Some(next_o) = retry_outcome {
+                            let has_cands = !next_o.candidates.is_empty();
+                            outcome = next_o;
+                            if has_cands {
+                                channel_access = None;
+                                break;
+                            }
+                            if let Some(next_gate) = outcome.channel_requirement.clone() {
+                                current_gate = next_gate;
+                                current_msg_id = outcome.message_id;
+                                if attempt >= MAX_GATE_RETRIES {
+                                    channel_access = Some(
+                                        gate_svc.build_exhausted_gate_response(&current_gate, None),
+                                    );
+                                }
+                            } else {
+                                break;
+                            }
+                        } else if attempt >= MAX_GATE_RETRIES {
+                            channel_access =
+                                Some(gate_svc.build_exhausted_gate_response(&current_gate, None));
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(SearchResponse {
             query: query.to_string(),
             candidates: outcome.candidates,
             title_groups: outcome.title_groups,
             pagination: Some(outcome.pagination),
             channel_requirement: outcome.channel_requirement,
+            channel_access,
             metadata_enrichment: HashMap::new(),
             is_cached: false,
             error: None,
@@ -729,6 +1028,7 @@ pub(crate) fn combine_bot_search_results(
     let mut first_error: Option<TelegramSearchError> = None;
     let mut partial_failures: Vec<String> = Vec::new();
     let mut fallback_channel_req: Option<ChannelRequirement> = None;
+    let mut fallback_channel_access: Option<ChannelGateResponse> = None;
     let mut pagination: Option<SearchPaginationInfo> = None;
 
     for (bot_name, res) in bot_results {
@@ -740,6 +1040,9 @@ pub(crate) fn combine_bot_search_results(
                 }
                 if fallback_channel_req.is_none() && resp.channel_requirement.is_some() {
                     fallback_channel_req = resp.channel_requirement;
+                }
+                if fallback_channel_access.is_none() && resp.channel_access.is_some() {
+                    fallback_channel_access = resp.channel_access;
                 }
                 all_candidates.extend(resp.candidates);
             }
@@ -768,10 +1071,10 @@ pub(crate) fn combine_bot_search_results(
             .push(c.clone());
     }
 
-    let channel_requirement = if combined.is_empty() {
-        fallback_channel_req
+    let (channel_requirement, channel_access) = if combined.is_empty() {
+        (fallback_channel_req, fallback_channel_access)
     } else {
-        None
+        (None, None)
     };
 
     let partial_error = if !partial_failures.is_empty() {
@@ -789,6 +1092,7 @@ pub(crate) fn combine_bot_search_results(
         title_groups,
         pagination: pagination.or_else(|| Some(SearchPaginationInfo::default())),
         channel_requirement,
+        channel_access,
         metadata_enrichment: HashMap::new(),
         is_cached: false,
         error: partial_error,

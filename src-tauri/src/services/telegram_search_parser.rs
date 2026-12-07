@@ -221,6 +221,7 @@ pub fn detect_channel_requirement(
         "join my channel",
         "must join",
         "force sub",
+        "force subscription",
         "fsub",
         "subscribe to",
         "please join",
@@ -228,6 +229,7 @@ pub fn detect_channel_requirement(
         "channel membership",
         "subscribe our channel",
         "you haven't joined",
+        "you haven’t joined",
         "you have not joined",
     ];
 
@@ -240,17 +242,29 @@ pub fn detect_channel_requirement(
     let mut detected_invite_url: Option<String> = None;
     let mut detected_username: Option<String> = None;
     let mut channel_urls: Vec<String> = Vec::new();
+    let mut seen_target_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut retry_callback: Option<String> = None;
     let mut retry_start_payload: Option<String> = None;
 
     let push_unique_channel = |url_to_add: String,
                                urls: &mut Vec<String>,
+                               seen: &mut std::collections::HashSet<String>,
                                first_invite: &mut Option<String>| {
-        if !urls.iter().any(|u| u.eq_ignore_ascii_case(&url_to_add)) {
-            urls.push(url_to_add.clone());
+        let (canonical_url, dedup_key) = match parse_channel_link(&url_to_add) {
+            Some(ParsedChannelTarget::Public(u)) => (
+                format!("https://t.me/{}", u.trim_start_matches('@')),
+                format!("pub:{}", u.to_ascii_lowercase()),
+            ),
+            Some(ParsedChannelTarget::Private(h)) => {
+                (url_to_add.clone(), format!("priv:{h}"))
+            }
+            None => return,
+        };
+        if seen.insert(dedup_key) {
+            urls.push(canonical_url.clone());
         }
         if first_invite.is_none() {
-            *first_invite = Some(url_to_add);
+            *first_invite = Some(canonical_url);
         }
     };
 
@@ -298,12 +312,18 @@ pub fn detect_channel_requirement(
                     if !matches_bot {
                         match target {
                             ParsedChannelTarget::Public(u) => {
+                                if u.eq_ignore_ascii_case("cineforge")
+                                    || u.eq_ignore_ascii_case("stre89d_bot")
+                                {
+                                    continue;
+                                }
                                 if detected_username.is_none() {
                                     detected_username = Some(u);
                                 }
                                 push_unique_channel(
                                     url.trim().to_string(),
                                     &mut channel_urls,
+                                    &mut seen_target_keys,
                                     &mut detected_invite_url,
                                 );
                             }
@@ -311,6 +331,7 @@ pub fn detect_channel_requirement(
                                 push_unique_channel(
                                     url.trim().to_string(),
                                     &mut channel_urls,
+                                    &mut seen_target_keys,
                                     &mut detected_invite_url,
                                 );
                             }
@@ -374,12 +395,18 @@ pub fn detect_channel_requirement(
                         } else {
                             trimmed.to_string()
                         };
-                        push_unique_channel(canonical, &mut channel_urls, &mut detected_invite_url);
+                        push_unique_channel(
+                            canonical,
+                            &mut channel_urls,
+                            &mut seen_target_keys,
+                            &mut detected_invite_url,
+                        );
                     }
                     ParsedChannelTarget::Private(_) => {
                         push_unique_channel(
                             trimmed.to_string(),
                             &mut channel_urls,
+                            &mut seen_target_keys,
                             &mut detected_invite_url,
                         );
                     }
@@ -962,5 +989,27 @@ mod tests {
         let (candidates, _, _, channel_req) = parse_bot_response(&msg, "Spoty_xbot", 1);
         assert_eq!(candidates.len(), 1);
         assert!(channel_req.is_none(), "Bare UPDATES link must not trigger channel_requirement");
+    }
+
+    #[test]
+    fn test_detect_channel_requirement_normalizes_and_recognizes_i_joined_button() {
+        let text = "Force subscription required! You haven’t joined @my_updates_chan or https://telegram.me/my_updates_chan or https://t.me/Spoty_xbot";
+        let buttons = vec![
+            RawInlineButton {
+                text: "Join Channel".to_string(),
+                callback_data: None,
+                url: Some("https://t.me/my_updates_chan".to_string()),
+            },
+            RawInlineButton {
+                text: "Me Joined".to_string(),
+                callback_data: Some("check_me_joined".to_string()),
+                url: None,
+            },
+        ];
+
+        let req = detect_channel_requirement(text, &buttons, Some("Spoty_xbot"))
+            .expect("Should detect channel gate");
+        assert_eq!(req.channel_urls, vec!["https://t.me/my_updates_chan".to_string()]);
+        assert_eq!(req.retry_callback.as_deref(), Some("check_me_joined"));
     }
 }

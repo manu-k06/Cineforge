@@ -129,7 +129,7 @@ export default function App() {
   const [maintenance, setMaintenance] = useState({ enabled: false, message: '', eta: '' })
   const [desktopConfig, setDesktopConfig] = useState({
     update_enabled: true,
-    latest_version: '1.0.0',
+    latest_version: '1.2.0',
     min_supported_version: '1.0.0',
     download_url: '',
     release_notes: '',

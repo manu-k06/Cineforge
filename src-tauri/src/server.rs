@@ -19,7 +19,6 @@ use crate::api::telegram::create_telegram_auth_router_with_services;
 use crate::config::ServerConfig;
 use crate::services::bot_provisioning::BotProvisioningService;
 use crate::services::library_db::LibraryDbService;
-use crate::services::streamer_sidecar::StreamerSidecarService;
 use crate::services::telegram_auth::TelegramAuthService;
 use crate::services::telegram_delivery::TelegramDeliveryService;
 use crate::services::telegram_search::TelegramSearchService;
@@ -38,7 +37,7 @@ pub struct BackendInfo {
 pub struct RunningServer {
     pub info: BackendInfo,
     pub shutdown_tx: Option<oneshot::Sender<()>>,
-    pub sidecar: Arc<StreamerSidecarService>,
+    pub rust_streamer: Arc<crate::services::telegram_streamer::TelegramStreamerService>,
 }
 
 /// Handler for GET /health and GET /api/health
@@ -69,14 +68,14 @@ fn build_restricted_cors() -> CorsLayer {
         .allow_headers(tower_http::cors::Any)
 }
 
-/// Builds the Axum router with provided services.
+/// Builds the Axum router with provided services and a single shared `TelegramStreamerService`.
 pub fn create_router_with_services(
     tmdb_service: Arc<TmdbService>,
     telegram_auth_service: Arc<TelegramAuthService>,
     telegram_search_service: Arc<TelegramSearchService>,
     telegram_delivery_service: Arc<TelegramDeliveryService>,
-    streamer_sidecar_service: Arc<StreamerSidecarService>,
     bot_provisioning_service: Arc<BotProvisioningService>,
+    rust_streamer: Arc<crate::services::telegram_streamer::TelegramStreamerService>,
     library_db_service: Arc<LibraryDbService>,
     axum_port: u16,
 ) -> Router {
@@ -88,8 +87,8 @@ pub fn create_router_with_services(
             "/api/telegram/auth",
             create_telegram_auth_router_with_services(
                 telegram_auth_service,
-                Arc::clone(&streamer_sidecar_service),
                 bot_provisioning_service,
+                Arc::clone(&rust_streamer),
             ),
         )
         .nest(
@@ -101,26 +100,31 @@ pub fn create_router_with_services(
             "/api/subtitles",
             crate::api::subtitles::create_subtitles_router(),
         )
-        .merge(create_stream_router(streamer_sidecar_service))
+        .merge(create_stream_router(rust_streamer))
         .layer(build_restricted_cors())
 }
 
-/// Helper for tests to build a router with mock streamer, provisioning, and delivery services.
+/// Helper for tests to build a router with mock provisioning, delivery, and Rust streamer services.
 pub fn create_test_router_with_services(
     tmdb_service: Arc<TmdbService>,
     telegram_auth_service: Arc<TelegramAuthService>,
     telegram_search_service: Arc<TelegramSearchService>,
 ) -> Router {
-    let sidecar = Arc::new(StreamerSidecarService::new_mock(59199));
     let provisioning = Arc::new(BotProvisioningService::new_mock(
         88888888,
         "cf_mock_streamer_bot",
         "mock_token",
     ));
+    let rust_streamer = Arc::new(
+        crate::services::telegram_streamer::TelegramStreamerService::new(
+            Arc::clone(&telegram_auth_service),
+            Arc::clone(&provisioning),
+        ),
+    );
     let delivery = Arc::new(TelegramDeliveryService::new(
         Arc::clone(&telegram_auth_service),
-        Arc::clone(&sidecar),
         Arc::clone(&provisioning),
+        Arc::clone(&rust_streamer),
     ));
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -137,38 +141,46 @@ pub fn create_test_router_with_services(
         telegram_auth_service,
         telegram_search_service,
         delivery,
-        sidecar,
         provisioning,
+        rust_streamer,
         library_db,
         59199,
     )
 }
 
 /// Builds the Axum router with health, metadata, telegram auth, search, delivery, and streaming endpoints.
-pub fn create_router(bound_port: u16) -> (Router, Arc<StreamerSidecarService>) {
-    let (router, sidecar, _, _) = create_router_with_warmup_handles(bound_port);
-    (router, sidecar)
+pub fn create_router(
+    bound_port: u16,
+) -> (
+    Router,
+    Arc<crate::services::telegram_streamer::TelegramStreamerService>,
+) {
+    let (router, rust_streamer) = create_router_with_warmup_handles(bound_port);
+    (router, rust_streamer)
 }
 
 fn create_router_with_warmup_handles(
     bound_port: u16,
 ) -> (
     Router,
-    Arc<StreamerSidecarService>,
-    Arc<TelegramAuthService>,
-    Arc<BotProvisioningService>,
+    Arc<crate::services::telegram_streamer::TelegramStreamerService>,
 ) {
     crate::config::load_env_files();
     let tmdb_config = TmdbConfig::default();
     let tmdb_service = Arc::new(TmdbService::new(tmdb_config));
     let telegram_auth_service = Arc::new(TelegramAuthService::new());
     let telegram_search_service = Arc::new(TelegramSearchService::new(Arc::clone(&telegram_auth_service)));
-    let streamer_sidecar_service = Arc::new(StreamerSidecarService::new());
     let bot_provisioning_service = Arc::new(BotProvisioningService::new());
+    let rust_streamer = Arc::new(
+        crate::services::telegram_streamer::TelegramStreamerService::new(
+            Arc::clone(&telegram_auth_service),
+            Arc::clone(&bot_provisioning_service),
+        ),
+    );
     let telegram_delivery_service = Arc::new(TelegramDeliveryService::new(
         Arc::clone(&telegram_auth_service),
-        Arc::clone(&streamer_sidecar_service),
         Arc::clone(&bot_provisioning_service),
+        Arc::clone(&rust_streamer),
     ));
     let library_db_service = Arc::new(
         LibraryDbService::new().expect("Failed to initialize local SQLite library database"),
@@ -179,18 +191,13 @@ fn create_router_with_warmup_handles(
         Arc::clone(&telegram_auth_service),
         telegram_search_service,
         telegram_delivery_service,
-        Arc::clone(&streamer_sidecar_service),
         Arc::clone(&bot_provisioning_service),
+        Arc::clone(&rust_streamer),
         library_db_service,
         bound_port,
     );
 
-    (
-        router,
-        streamer_sidecar_service,
-        telegram_auth_service,
-        bot_provisioning_service,
-    )
+    (router, rust_streamer)
 }
 
 /// Starts the embedded Axum HTTP service bound strictly to loopback (127.0.0.1).
@@ -211,21 +218,13 @@ pub async fn start_server(config: ServerConfig) -> Result<RunningServer, Box<dyn
     };
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let (router, streamer_sidecar, telegram_auth, bot_provisioning) =
-        create_router_with_warmup_handles(bound_port);
+    let (router, rust_streamer) = create_router_with_warmup_handles(bound_port);
 
-    // Clean up any verified stale sidecar from a previous crash, then warm up the personal streamer bot
-    // and Go sidecar in the background if Telegram is already connected (non-blocking for UI startup).
-    let sidecar_for_startup = Arc::clone(&streamer_sidecar);
-    tokio::spawn(async move {
-        sidecar_for_startup.cleanup_stale_on_startup().await;
-        crate::services::streamer_sidecar::spawn_streamer_warmup(
-            telegram_auth,
-            bot_provisioning,
-            sidecar_for_startup,
-        );
-    });
-    let sidecar_for_shutdown = Arc::clone(&streamer_sidecar);
+    // Warm up the Rust streamer in the background if Telegram is already connected (non-blocking for UI).
+    crate::services::telegram_streamer::TelegramStreamerService::spawn_warmup(Arc::clone(
+        &rust_streamer,
+    ));
+    let rust_streamer_for_shutdown = Arc::clone(&rust_streamer);
 
     // Spawn server in a background Tokio task with graceful shutdown
     tokio::spawn(async move {
@@ -234,10 +233,7 @@ pub async fn start_server(config: ServerConfig) -> Result<RunningServer, Box<dyn
             .with_graceful_shutdown(async move {
                 let _ = shutdown_rx.await;
                 log::info!("Local Axum API server received shutdown signal.");
-                sidecar_for_shutdown.mark_app_shutting_down();
-                if let Err(err) = sidecar_for_shutdown.stop().await {
-                    log::warn!("Error stopping Go streamer sidecar on shutdown: {err}");
-                }
+                rust_streamer_for_shutdown.stop().await;
             })
             .await
         {
@@ -248,7 +244,7 @@ pub async fn start_server(config: ServerConfig) -> Result<RunningServer, Box<dyn
     Ok(RunningServer {
         info,
         shutdown_tx: Some(shutdown_tx),
-        sidecar: streamer_sidecar,
+        rust_streamer,
     })
 }
 
@@ -791,7 +787,7 @@ mod tests {
         assert_eq!(json["playback_mode"], "browser");
         let stream_url = json["stream_url"].as_str().expect("stream_url string");
         assert!(stream_url.starts_with("http://127.0.0.1:"));
-        assert!(stream_url.contains("/api/stream/"));
+        assert!(stream_url.contains("/api/stream/rust/"));
         assert!(stream_url.contains("hash="));
     }
 
@@ -1039,6 +1035,103 @@ mod tests {
         assert_eq!(ok_deliver.status(), StatusCode::OK);
         let del_json: serde_json::Value = serde_json::from_slice(&to_bytes(ok_deliver.into_body(), 1024 * 16).await.unwrap()).unwrap();
         assert_eq!(del_json["success"], true);
-        assert!(del_json["stream_url"].as_str().unwrap().contains("/api/stream/1001"));
+        assert!(del_json["stream_url"].as_str().unwrap().contains("/api/stream/rust/1001"));
+    }
+
+    #[tokio::test]
+    async fn test_shared_telegram_streamer_across_delivery_and_routes() {
+        use crate::services::telegram_streamer::{
+            BoxFuture, CancelToken, ChunkFetcher, FetchOutcome, ForwardedDocumentMeta,
+            OwnedStreamerClient, StreamError, StreamerAccountSession, StreamerBackend,
+            TelegramStreamerService,
+        };
+        use grammers_client::tl;
+
+        struct NoopFetcher;
+        impl ChunkFetcher for NoopFetcher {
+            fn fetch_chunk<'a>(
+                &'a self,
+                _dc_id: i32,
+                _location: &'a tl::enums::InputFileLocation,
+                _offset: i64,
+                _limit: i32,
+            ) -> BoxFuture<'a, Result<FetchOutcome, StreamError>> {
+                Box::pin(async { Ok(FetchOutcome::Bytes(vec![0u8; 64])) })
+            }
+            fn copy_auth_to_dc(&self, _target_dc: i32) -> BoxFuture<'_, Result<(), StreamError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        struct SingleBackend;
+        impl StreamerBackend for SingleBackend {
+            fn current_connected_account(&self) -> BoxFuture<'_, Option<StreamerAccountSession>> {
+                Box::pin(async {
+                    Some(StreamerAccountSession {
+                        account_scope: "owner:shared".to_string(),
+                        bot_token: Some("tok".to_string()),
+                        api_id: 1,
+                        api_hash: "h".to_string(),
+                    })
+                })
+            }
+            fn connect_streamer_client(
+                &self,
+                session: StreamerAccountSession,
+                _cancel: CancelToken,
+            ) -> BoxFuture<'_, Result<OwnedStreamerClient, StreamError>> {
+                Box::pin(async move {
+                    Ok(OwnedStreamerClient::from_fetcher(
+                        session.account_scope,
+                        Arc::new(NoopFetcher),
+                    ))
+                })
+            }
+        }
+
+        let shared_streamer = Arc::new(TelegramStreamerService::with_backend(Arc::new(SingleBackend)));
+        let auth = Arc::new(TelegramAuthService::new_mock());
+        let provisioning = Arc::new(BotProvisioningService::new_mock(
+            88888888,
+            "cf_mock_streamer_bot",
+            "mock_token",
+        ));
+        let delivery = Arc::new(TelegramDeliveryService::new(
+            Arc::clone(&auth),
+            Arc::clone(&provisioning),
+            Arc::clone(&shared_streamer),
+        ));
+
+        // Prove delivery holds the exact same Arc<TelegramStreamerService>.
+        assert!(Arc::ptr_eq(delivery.rust_streamer(), &shared_streamer));
+
+        // Register a stream token via delivery's shared service and validate it through the
+        // HTTP route handler using the same shared service.
+        let scope = delivery.rust_streamer().ensure_ready().await.unwrap();
+        let token = delivery
+            .rust_streamer()
+            .register_resolved_stream(
+                &scope,
+                ForwardedDocumentMeta {
+                    forwarded_message_id: 321,
+                    document_id: 777,
+                    access_hash: 888,
+                    file_reference: vec![1, 2, 3],
+                    dc_id: 2,
+                    total_size: 64,
+                    mime_type: "video/mp4".to_string(),
+                    filename: "shared.mp4".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let opened = shared_streamer
+            .open_stream(321, &token, Some("bytes=0-15"))
+            .await
+            .unwrap();
+        assert_eq!(opened.meta.forwarded_message_id, 321);
+        assert_eq!(opened.range.start, 0);
+        assert_eq!(opened.range.end, 15);
+        shared_streamer.unregister_stream(opened.stream_id);
     }
 }

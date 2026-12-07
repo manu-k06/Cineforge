@@ -21,6 +21,11 @@
   min-height: 100vh;
 }
 
+.watch-cursor-hidden,
+.watch-cursor-hidden * {
+  cursor: none !important;
+}
+
 .video-viewport {
   position: absolute;
   inset: 0;

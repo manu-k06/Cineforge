@@ -104,6 +104,9 @@ pub enum VlcCommand {
         viewport_width: i32,
         viewport_height: i32,
     },
+    SetCursorHidden {
+        hidden: bool,
+    },
     Shutdown,
 }
 
@@ -353,6 +356,7 @@ fn state_code_to_str(code: c_int) -> &'static str {
 
 #[cfg(target_os = "windows")]
 pub mod win_host {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
     use tauri::{AppHandle, Emitter};
@@ -363,13 +367,19 @@ pub mod win_host {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, EnumChildWindows, GetClassNameW, GetParent, PostMessageW,
-        RegisterClassExW, SetWindowPos, CS_DBLCLKS, HWND_BOTTOM, HWND_TOP, SWP_HIDEWINDOW,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WM_CLOSE,
-        WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+        RegisterClassExW, SetCursor, SetWindowPos, CS_DBLCLKS, HWND_BOTTOM, HWND_TOP,
+        SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        WM_CLOSE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_SETCURSOR, WNDCLASSEXW,
+        WS_CHILD, WS_CLIPCHILDREN,
     };
 
     static HOST_APP_HANDLE: Mutex<Option<AppHandle>> = Mutex::new(None);
     static LAST_MOUSEMOVE: Mutex<Option<Instant>> = Mutex::new(None);
+    static HIDE_HOST_CURSOR: AtomicBool = AtomicBool::new(false);
+
+    pub fn set_host_cursor_hidden(hidden: bool) {
+        HIDE_HOST_CURSOR.store(hidden, Ordering::SeqCst);
+    }
 
     pub fn set_event_app_handle(app: AppHandle) {
         if let Ok(mut guard) = HOST_APP_HANDLE.lock() {
@@ -398,7 +408,16 @@ pub mod win_host {
                     }
                 }
             }
+            WM_SETCURSOR => {
+                if HIDE_HOST_CURSOR.load(Ordering::SeqCst) {
+                    unsafe { SetCursor(std::ptr::null_mut()) };
+                    return 1;
+                }
+            }
             WM_MOUSEMOVE => {
+                if HIDE_HOST_CURSOR.swap(false, Ordering::SeqCst) {
+                    let _ = unsafe { DefWindowProcW(hwnd, WM_SETCURSOR, hwnd as WPARAM, 1) };
+                }
                 let should_emit = if let Ok(mut guard) = LAST_MOUSEMOVE.lock() {
                     let now = Instant::now();
                     let ok = guard
@@ -888,6 +907,8 @@ impl VlcPlayerService {
                             }
                         }
                         VlcCommand::Stop => {
+                            #[cfg(target_os = "windows")]
+                            win_host::set_host_cursor_hidden(false);
                             active_media = None;
                             buffering_flag.store(false, Ordering::Release);
                             pending_seek_ms = None;
@@ -987,7 +1008,14 @@ impl VlcPlayerService {
                                 }
                             }
                         }
+                        VlcCommand::SetCursorHidden { hidden } => {
+                            #[cfg(target_os = "windows")]
+                            win_host::set_host_cursor_hidden(hidden);
+                            let _ = hidden;
+                        }
                         VlcCommand::Shutdown => {
+                            #[cfg(target_os = "windows")]
+                            win_host::set_host_cursor_hidden(false);
                             should_exit = true;
                             break;
                         }

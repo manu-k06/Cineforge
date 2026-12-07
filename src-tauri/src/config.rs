@@ -60,7 +60,7 @@ impl Default for ServerConfig {
     }
 }
 
-/// Resolves Telegram MTProto API credentials for the backend and sidecar.
+/// Resolves Telegram MTProto API credentials for the desktop backend.
 /// Runtime environment variables (including loaded `.env` files in dev) always
 /// take precedence; packaged builds fall back to compile-time embedded Rust values.
 pub fn resolve_telegram_credentials() -> Result<(i32, String), String> {

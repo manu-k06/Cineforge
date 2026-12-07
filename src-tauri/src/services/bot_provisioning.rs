@@ -214,7 +214,7 @@ impl BotProvisioningService {
             *self.runtime_bot_token.write().await = None;
             *self.active_bot_info.write().await = None;
             *self.active_user_id.write().await = None;
-            let _ = storage::delete_encrypted_streamer_session();
+            let _ = storage::delete_encrypted_rust_streamer_session();
         }
 
         // Validate that provisioning URL uses HTTPS in production

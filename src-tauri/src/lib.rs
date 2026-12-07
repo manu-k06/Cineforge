@@ -7,30 +7,20 @@ pub mod services;
 
 #[cfg(not(test))]
 use commands::VlcState;
-use services::streamer_sidecar::StreamerSidecarService;
 #[cfg(not(test))]
 use services::vlc_player::{VlcCommand, VlcPlayerService};
-use std::sync::{Arc, Mutex};
+#[cfg(not(test))]
+use std::sync::Arc;
+use std::sync::Mutex;
 #[cfg(not(test))]
 use tauri::Manager;
 use tokio::sync::oneshot;
 
 pub struct ShutdownState(pub Mutex<Option<oneshot::Sender<()>>>);
 #[cfg(not(test))]
-pub struct SidecarState(pub Arc<StreamerSidecarService>);
-
-#[cfg(not(test))]
-struct SidecarDropGuard(Arc<StreamerSidecarService>);
-
-#[cfg(not(test))]
-impl Drop for SidecarDropGuard {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            log::warn!("Cineforge unwinding from panic; running synchronous streamer sidecar cleanup.");
-            self.0.force_cleanup_sync();
-        }
-    }
-}
+pub struct RustStreamerState(
+    pub Arc<services::telegram_streamer::TelegramStreamerService>,
+);
 
 #[cfg(not(test))]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -44,8 +34,7 @@ pub fn run() {
 
     let backend_info = running_server.info.clone();
     let shutdown_tx = running_server.shutdown_tx;
-    let sidecar_service = running_server.sidecar;
-    let _sidecar_drop_guard = SidecarDropGuard(Arc::clone(&sidecar_service));
+    let rust_streamer_service = running_server.rust_streamer;
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -55,6 +44,7 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_opener::init())
         .plugin(
             tauri_plugin_log::Builder::default()
                 .level(log::LevelFilter::Info)
@@ -101,7 +91,7 @@ pub fn run() {
         })
         .manage(backend_info)
         .manage(ShutdownState(Mutex::new(shutdown_tx)))
-        .manage(SidecarState(sidecar_service))
+        .manage(RustStreamerState(rust_streamer_service))
         .invoke_handler(tauri::generate_handler![
             commands::get_backend_info,
             commands::vlc_set_bounds,
@@ -118,6 +108,7 @@ pub fn run() {
             commands::vlc_load_subtitle_content,
             commands::vlc_set_subtitle_delay,
             commands::vlc_set_display_mode,
+            commands::vlc_set_cursor_hidden,
             commands::vlc_set_fullscreen,
             commands::vlc_get_fullscreen,
         ])
@@ -126,31 +117,33 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if let tauri::RunEvent::Exit = event {
-            log::info!("Application exiting, shutting down LibVLC, streamer sidecar, and local Axum server...");
-            if let Some(sidecar_state) = app_handle.try_state::<SidecarState>() {
-                sidecar_state.0.mark_app_shutting_down();
-            }
+            log::info!("Application exiting, shutting down LibVLC, Rust streamer, and local Axum server...");
             if let Some(vlc_state) = app_handle.try_state::<VlcState>() {
                 if let Ok(ref vlc) = vlc_state.0 {
                     let _ = vlc.send(VlcCommand::Shutdown);
                 }
             }
+            let mut sent_server_shutdown = false;
             if let Some(state) = app_handle.try_state::<ShutdownState>() {
                 if let Ok(mut lock) = state.0.lock() {
                     if let Some(tx) = lock.take() {
-                        let _ = tx.send(());
+                        sent_server_shutdown = tx.send(()).is_ok();
                     }
                 }
             }
-            if let Some(sidecar_state) = app_handle.try_state::<SidecarState>() {
-                let sidecar = Arc::clone(&sidecar_state.0);
-                tauri::async_runtime::block_on(async move {
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_secs(5),
-                        sidecar.stop(),
-                    )
-                    .await;
-                });
+            // Axum graceful shutdown owns stopping RustStreamerService once; only fall back
+            // defensively here if the server shutdown channel was already consumed.
+            if !sent_server_shutdown {
+                if let Some(rust_state) = app_handle.try_state::<RustStreamerState>() {
+                    let rust_streamer = Arc::clone(&rust_state.0);
+                    tauri::async_runtime::block_on(async move {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            rust_streamer.stop(),
+                        )
+                        .await;
+                    });
+                }
             }
         }
     });

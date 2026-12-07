@@ -1,6 +1,6 @@
 [package]
 name = "cineforge"
-version = "1.0.0"
+version = "1.2.0"
 description = "Cineforge Windows Desktop Application"
 authors = ["Cineforge Team"]
 edition = "2024"
@@ -46,6 +46,7 @@ libloading = "0.8"
 rusqlite = { version = "0.32", features = ["bundled"] }
 tauri-plugin-deep-link = "2.6.3"
 tauri-plugin-single-instance = { version = "2.5.5", features = ["deep-link"] }
+tauri-plugin-opener = "2.7.3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

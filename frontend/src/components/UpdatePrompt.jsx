@@ -1,22 +1,7 @@
 import React, { useState } from 'react'
 import { ArrowRight, CheckCircle2, Download, Film, Power, Sparkles, X } from 'lucide-react'
+import { isSafeExternalUrl, openExternalUrl } from '../utils/openExternalUrl'
 import './UpdatePrompt.css'
-
-function isSafeExternalUrl(raw) {
-  if (typeof raw !== 'string' || !raw.trim()) return false
-  try {
-    const parsed = new URL(raw.trim())
-    return parsed.protocol === 'https:'
-  } catch {
-    return false
-  }
-}
-
-function openDownloadUrl(url) {
-  if (!isSafeExternalUrl(url)) return false
-  window.open(url.trim(), '_blank', 'noopener,noreferrer')
-  return true
-}
 
 async function quitDesktopApp() {
   try {
@@ -42,18 +27,28 @@ function parseReleaseNoteItems(raw) {
 }
 
 export function ForcedUpdateScreen({ policy }) {
-  const [downloadStatus, setDownloadStatus] = useState('idle') // 'idle' | 'opened' | 'missing'
+  const [downloadStatus, setDownloadStatus] = useState('idle') // 'idle' | 'opened' | 'missing' | 'failed'
+  const [isOpening, setIsOpening] = useState(false)
   const [logoError, setLogoError] = useState(false)
 
   const currentVersion = formatVersionLabel(policy?.installedVersion)
   const newVersion = formatVersionLabel(policy?.latestVersion || policy?.requiredVersion)
   const releaseNoteItems = parseReleaseNoteItems(policy?.releaseNotes)
 
-  const handleDownload = () => {
-    if (openDownloadUrl(policy?.downloadUrl)) {
-      setDownloadStatus('opened')
-    } else {
-      setDownloadStatus('missing')
+  const handleDownload = async () => {
+    if (isOpening) return
+    setIsOpening(true)
+    try {
+      const result = await openExternalUrl(policy?.downloadUrl)
+      if (result.ok) {
+        setDownloadStatus('opened')
+      } else if (result.reason === 'invalid') {
+        setDownloadStatus('missing')
+      } else {
+        setDownloadStatus('failed')
+      }
+    } finally {
+      setIsOpening(false)
     }
   }
 
@@ -137,15 +132,22 @@ export function ForcedUpdateScreen({ policy }) {
           </div>
         )}
 
+        {downloadStatus === 'failed' && (
+          <div className="forced-update-status forced-update-status--missing" role="alert">
+            <span>We couldn’t open your browser automatically. Please try again.</span>
+          </div>
+        )}
+
         <div className="forced-update-actions">
           <button
             type="button"
             className="forced-update-btn forced-update-btn--primary"
             onClick={handleDownload}
+            disabled={isOpening}
             autoFocus
           >
             <Download size={16} aria-hidden="true" />
-            <span>Update Cineforge</span>
+            <span>{isOpening ? 'Opening...' : 'Update Cineforge'}</span>
           </button>
 
           <button
@@ -170,6 +172,8 @@ export function OptionalUpdateBanner({ policy }) {
       return ''
     }
   })
+  const [bannerStatus, setBannerStatus] = useState('idle') // 'idle' | 'opened' | 'error'
+  const [isOpening, setIsOpening] = useState(false)
 
   if (!policy || policy.mode !== 'optional' || dismissedVersion === policy.latestVersion) {
     return null
@@ -180,6 +184,17 @@ export function OptionalUpdateBanner({ policy }) {
     try {
       sessionStorage.setItem('cineforge_dismissed_optional_update', policy.latestVersion)
     } catch {}
+  }
+
+  const handleOptionalDownload = async () => {
+    if (isOpening) return
+    setIsOpening(true)
+    try {
+      const result = await openExternalUrl(policy?.downloadUrl)
+      setBannerStatus(result.ok ? 'opened' : 'error')
+    } finally {
+      setIsOpening(false)
+    }
   }
 
   return (
@@ -207,11 +222,14 @@ export function OptionalUpdateBanner({ policy }) {
         </span>
         <p className="maintenance-banner-message">
           Cineforge v{policy.latestVersion} is available{policy.releaseNotes ? ` — ${policy.releaseNotes}` : '.'}
+          {bannerStatus === 'opened' ? ' The download has opened in your browser.' : ''}
+          {bannerStatus === 'error' ? ' We couldn’t open your browser automatically. Please try again.' : ''}
         </p>
         {isSafeExternalUrl(policy.downloadUrl) && (
           <button
             type="button"
-            onClick={() => openDownloadUrl(policy.downloadUrl)}
+            onClick={handleOptionalDownload}
+            disabled={isOpening}
             style={{
               padding: '4px 10px',
               borderRadius: '6px',
@@ -220,10 +238,11 @@ export function OptionalUpdateBanner({ policy }) {
               color: '#dbeafe',
               fontSize: '12px',
               fontWeight: 600,
-              cursor: 'pointer',
+              cursor: isOpening ? 'default' : 'pointer',
+              opacity: isOpening ? 0.7 : 1,
             }}
           >
-            Update Now
+            {isOpening ? 'Opening...' : 'Update Now'}
           </button>
         )}
       </div>

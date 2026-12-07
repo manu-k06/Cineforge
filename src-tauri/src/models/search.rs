@@ -3,6 +3,49 @@ use std::collections::HashMap;
 
 use crate::models::metadata::MovieMetadata;
 
+/// Structured channel-access state returned consistently across search, TV, and delivery.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelAccessStatus {
+    ChannelAccessRequired,
+    Joining,
+    JoinedChecking,
+    ApprovalRequired,
+    AlreadyMember,
+    RateLimited,
+    InvalidChannel,
+    NotConnected,
+    Failed,
+}
+
+/// Safe public view of a required Telegram channel (never exposes invite hashes or bot internals).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelTargetView {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telegram_url: Option<String>,
+    pub state: ChannelAccessStatus,
+    #[serde(default)]
+    pub approval_required: bool,
+}
+
+/// Unified structured channel-access response returned by `/api/search`, `/api/tv/*`, and delivery.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChannelGateResponse {
+    pub status: ChannelAccessStatus,
+    #[serde(default)]
+    pub channels: Vec<ChannelTargetView>,
+    pub retry_available: bool,
+    pub approval_required: bool,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_seconds: Option<u64>,
+}
+
 /// Channel membership or access requirement imposed by the bot or Telegram.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct ChannelRequirement {
@@ -96,6 +139,8 @@ pub struct SearchResponse {
     pub title_groups: HashMap<String, Vec<SearchCandidate>>,
     pub pagination: Option<SearchPaginationInfo>,
     pub channel_requirement: Option<ChannelRequirement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_access: Option<ChannelGateResponse>,
     pub metadata_enrichment: HashMap<String, MovieMetadata>,
     pub is_cached: bool,
     pub error: Option<String>,
@@ -201,6 +246,8 @@ pub struct TvBotStepResponse {
     pub cursor_msg_id: i64,
     pub pagination: Option<SearchPaginationInfo>,
     pub channel_requirement: Option<ChannelRequirement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_access: Option<ChannelGateResponse>,
 }
 
 /// Incremental episode polling response for `/api/tv/episodes`.
@@ -217,4 +264,6 @@ pub struct TvEpisodesPollResponse {
     pub cursor_msg_id: i64,
     pub pagination: Option<SearchPaginationInfo>,
     pub channel_requirement: Option<ChannelRequirement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_access: Option<ChannelGateResponse>,
 }

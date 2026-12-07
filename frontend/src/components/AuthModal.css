@@ -447,6 +447,7 @@
   font-size: 0.9rem;
   font-weight: 600;
   text-decoration: none;
+  cursor: pointer;
   box-shadow: 0 8px 20px rgba(159, 48, 56, 0.22);
   transition: background-color 160ms ease, transform 120ms ease;
   box-sizing: border-box;

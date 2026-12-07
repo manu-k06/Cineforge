@@ -543,7 +543,7 @@ mod tests {
                     year: Some("2010".to_string()),
                     poster_url: None,
                     backdrop_url: None,
-                    stream_url: "http://127.0.0.1:9999/api/stream/1".to_string(),
+                    stream_url: "http://127.0.0.1:9999/api/stream/rust/1?hash=test".to_string(),
                     candidate_title: Some("Inception 1080p".to_string()),
                     candidate_id: Some("cand_1".to_string()),
                     source_bot: Some("Spoty_xbot".to_string()),

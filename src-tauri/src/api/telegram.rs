@@ -12,37 +12,40 @@ use crate::models::telegram::{
     TelegramAuthActionResponse, TelegramAuthStatusResponse, TelegramQrResponse,
 };
 use crate::services::bot_provisioning::BotProvisioningService;
-use crate::services::streamer_sidecar::StreamerSidecarService;
 use crate::services::telegram_auth::TelegramAuthService;
+use crate::services::telegram_streamer::TelegramStreamerService;
 
 #[derive(Clone)]
 pub struct TelegramAuthState {
     pub auth: Arc<TelegramAuthService>,
-    pub sidecar: Arc<StreamerSidecarService>,
     pub provisioning: Arc<BotProvisioningService>,
+    pub rust_streamer: Arc<TelegramStreamerService>,
 }
 
-/// Convenience router builder using default/mock sidecar and provisioning services for tests.
+/// Convenience router builder using default/mock provisioning service for tests.
 pub fn create_telegram_auth_router(auth_service: Arc<TelegramAuthService>) -> Router {
-    let sidecar = Arc::new(StreamerSidecarService::new_mock(59199));
     let provisioning = Arc::new(BotProvisioningService::new_mock(
         88888888,
         "cf_mock_streamer_bot",
         "mock_token",
     ));
-    create_telegram_auth_router_with_services(auth_service, sidecar, provisioning)
+    let rust_streamer = Arc::new(TelegramStreamerService::new(
+        Arc::clone(&auth_service),
+        Arc::clone(&provisioning),
+    ));
+    create_telegram_auth_router_with_services(auth_service, provisioning, rust_streamer)
 }
 
-/// Full router builder with live auth, sidecar, and provisioning services.
+/// Full router builder with live auth, provisioning, and shared `TelegramStreamerService`.
 pub fn create_telegram_auth_router_with_services(
     auth_service: Arc<TelegramAuthService>,
-    sidecar_service: Arc<StreamerSidecarService>,
     provisioning_service: Arc<BotProvisioningService>,
+    rust_streamer: Arc<TelegramStreamerService>,
 ) -> Router {
     let state = TelegramAuthState {
         auth: auth_service,
-        sidecar: sidecar_service,
         provisioning: provisioning_service,
+        rust_streamer,
     };
 
     Router::new()
@@ -101,11 +104,7 @@ async fn check_qr(
     match state.auth.check_qr().await {
         Ok(res) => {
             if res.status == "connected" {
-                crate::services::streamer_sidecar::spawn_streamer_warmup(
-                    Arc::clone(&state.auth),
-                    Arc::clone(&state.provisioning),
-                    Arc::clone(&state.sidecar),
-                );
+                TelegramStreamerService::spawn_warmup(Arc::clone(&state.rust_streamer));
             }
             Ok(Json(res))
         }
@@ -162,11 +161,7 @@ async fn submit_code(
     match state.auth.submit_code(&payload.code).await {
         Ok(res) => {
             if res.status == "connected" {
-                crate::services::streamer_sidecar::spawn_streamer_warmup(
-                    Arc::clone(&state.auth),
-                    Arc::clone(&state.provisioning),
-                    Arc::clone(&state.sidecar),
-                );
+                TelegramStreamerService::spawn_warmup(Arc::clone(&state.rust_streamer));
             }
             Ok(Json(res))
         }
@@ -197,11 +192,7 @@ async fn submit_password(
     match state.auth.submit_password(&payload.password).await {
         Ok(res) => {
             if res.status == "connected" {
-                crate::services::streamer_sidecar::spawn_streamer_warmup(
-                    Arc::clone(&state.auth),
-                    Arc::clone(&state.provisioning),
-                    Arc::clone(&state.sidecar),
-                );
+                TelegramStreamerService::spawn_warmup(Arc::clone(&state.rust_streamer));
             }
             Ok(Json(res))
         }
@@ -232,7 +223,8 @@ async fn disconnect(
         || req.account_id.as_deref() == active_before.as_deref();
 
     if disconnecting_active {
-        let _ = state.sidecar.clear_saved_session().await;
+        state.rust_streamer.stop_for_disconnect().await;
+        let _ = crate::services::storage::delete_encrypted_rust_streamer_session();
         state.provisioning.clear_runtime_tokens().await;
     }
 
@@ -243,11 +235,7 @@ async fn disconnect(
     {
         Ok(res) => {
             if res.status == "connected" && disconnecting_active {
-                crate::services::streamer_sidecar::spawn_streamer_warmup(
-                    Arc::clone(&state.auth),
-                    Arc::clone(&state.provisioning),
-                    Arc::clone(&state.sidecar),
-                );
+                TelegramStreamerService::spawn_warmup(Arc::clone(&state.rust_streamer));
             }
             Ok(Json(res))
         }
@@ -271,17 +259,13 @@ async fn switch_account(
     State(state): State<TelegramAuthState>,
     Json(payload): Json<SwitchAccountRequest>,
 ) -> Result<Json<TelegramAuthActionResponse>, (StatusCode, Json<serde_json::Value>)> {
-    let _ = state.sidecar.stop().await;
+    state.rust_streamer.reset_for_account_switch().await;
     state.provisioning.clear_runtime_tokens().await;
 
     match state.auth.switch_account(&payload.account_id).await {
         Ok(res) => {
             if res.status == "connected" {
-                crate::services::streamer_sidecar::spawn_streamer_warmup(
-                    Arc::clone(&state.auth),
-                    Arc::clone(&state.provisioning),
-                    Arc::clone(&state.sidecar),
-                );
+                TelegramStreamerService::spawn_warmup(Arc::clone(&state.rust_streamer));
             }
             Ok(Json(res))
         }
@@ -314,18 +298,14 @@ async fn set_owner(
 ) -> Result<Json<TelegramAuthStatusResponse>, (StatusCode, Json<serde_json::Value>)> {
     // Clear in-memory streamer/tokens when switching or signing out of Cineforge;
     // never delete local encrypted Telegram session files on disk.
-    let _ = state.sidecar.stop().await;
+    state.rust_streamer.reset_for_account_switch().await;
     state.provisioning.clear_runtime_tokens().await;
 
     match state.auth.set_owner(payload.owner_id).await {
         Ok(mut status) => {
             if status.connected {
                 status.personal_bot = state.provisioning.get_personal_bot_info().await;
-                crate::services::streamer_sidecar::spawn_streamer_warmup(
-                    Arc::clone(&state.auth),
-                    Arc::clone(&state.provisioning),
-                    Arc::clone(&state.sidecar),
-                );
+                TelegramStreamerService::spawn_warmup(Arc::clone(&state.rust_streamer));
             }
             Ok(Json(status))
         }

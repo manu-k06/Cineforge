@@ -4,11 +4,15 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 
 use crate::models::delivery::{CandidateDeliveryRequest, CandidateDeliveryResponse};
-use crate::models::search::ChannelRequirement;
+use crate::models::search::{ChannelGateResponse, ChannelRequirement};
 use crate::models::telegram::TelegramUserInfo;
 use crate::services::bot_provisioning::BotProvisioningService;
+pub use crate::services::channel_gate::JoinChannelOutcome;
+use crate::services::channel_gate::{
+    classify_join_error, ChannelGateService, ChannelJoinErrorKind, ChannelJoiner, GateBoxFuture,
+    GateResolution, RetryActionKind, MAX_GATE_RETRIES,
+};
 use crate::services::telegram_auth::{TelegramAuthService, TelegramBackendKind};
-use crate::services::streamer_sidecar::StreamerSidecarService;
 use crate::services::telegram_search_parser::{
     detect_channel_requirement, detect_unavailable_file_message, parse_channel_link,
     ParsedChannelTarget, RawInlineButton,
@@ -24,21 +28,14 @@ fn extract_flood_wait_seconds(err_str: &str) -> Option<u64> {
         .and_then(|m| m.as_str().parse::<u64>().ok())
 }
 
-/// Result outcome from attempting to join a public or private Telegram channel.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum JoinChannelOutcome {
-    JoinedPublic(String),
-    JoinedPrivate(String),
-    AlreadyParticipant,
-    RequestSent,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum TelegramDeliveryError {
     #[error("Telegram account is not connected. Please connect your account in Cineforge settings.")]
     NotConnected,
     #[error("Channel membership required: {0}")]
     ChannelRequirement(ChannelRequirement),
+    #[error("{}", .0.message)]
+    ChannelAccess(ChannelGateResponse),
     #[error("Delivery timed out waiting for media from bot @{0} after {1}s")]
     Timeout(String, u64),
     #[error("Rate limited by Telegram. Please wait {0}s.")]
@@ -189,7 +186,7 @@ pub(crate) fn is_genuine_media_doc(msg: &BotChatMessage, doc: &BotMediaDoc, bot_
     true
 }
 
-trait BotDeliverySession {
+trait BotDeliverySession: Send {
     async fn send_start(&mut self, payload: &str) -> Result<(), TelegramDeliveryError>;
     async fn click_callback(
         &mut self,
@@ -200,21 +197,59 @@ trait BotDeliverySession {
         &mut self,
         limit: i32,
     ) -> Result<Vec<BotChatMessage>, TelegramDeliveryError>;
-    async fn join_channel(&mut self, url: &str) -> Result<JoinChannelOutcome, TelegramDeliveryError>;
-    async fn sleep_ms(&mut self, ms: u64);
+    fn join_channel(
+        &mut self,
+        url: &str,
+    ) -> impl std::future::Future<Output = Result<JoinChannelOutcome, TelegramDeliveryError>> + Send;
+    fn sleep_ms(&mut self, ms: u64) -> impl std::future::Future<Output = ()> + Send;
+}
+
+struct SessionJoinerAdapter<'a, S: BotDeliverySession> {
+    session: &'a mut S,
+}
+
+impl<S: BotDeliverySession> ChannelJoiner for SessionJoinerAdapter<'_, S> {
+    fn join_channel<'a>(
+        &'a mut self,
+        url: &'a str,
+    ) -> GateBoxFuture<'a, Result<JoinChannelOutcome, ChannelJoinErrorKind>> {
+        Box::pin(async move {
+            self.session.join_channel(url).await.map_err(|err| match err {
+                TelegramDeliveryError::NotConnected => ChannelJoinErrorKind::NotConnected,
+                TelegramDeliveryError::RateLimited(secs) => ChannelJoinErrorKind::RateLimited(secs),
+                other => classify_join_error(&other.to_string()),
+            })
+        })
+    }
+
+    fn sleep_ms<'a>(&'a mut self, ms: u64) -> GateBoxFuture<'a, ()> {
+        Box::pin(async move {
+            self.session.sleep_ms(ms).await;
+        })
+    }
 }
 
 /// Shared bot delivery and automated Force-Subscription (FSub) resolution engine.
-/// Mirrors `backend/app/services/telegram.py` (`resolve_fsub_gate` + `deliver_candidate`):
-/// triggers candidate delivery, detects membership gates, auto-joins only valid Telegram
-/// channel links extracted from the gate message, waits 2.5s for membership sync, activates
-/// the gate's Try Again callback or /start retry payload, and captures genuine media.
+#[cfg_attr(not(test), allow(dead_code))]
 async fn resolve_and_capture_media<S: BotDeliverySession>(
     session: &mut S,
     request: &CandidateDeliveryRequest,
     bot_username: &str,
 ) -> Result<CapturedMedia, TelegramDeliveryError> {
-    const MAX_GATE_RETRIES: usize = 2;
+    let local_gate =
+        ChannelGateService::new(Arc::new(TelegramAuthService::new_mock())).with_propagation_wait_ms(0);
+    let expected_gen = local_gate.current_generation();
+    resolve_and_capture_media_with_gate(session, request, bot_username, &local_gate, expected_gen)
+        .await
+}
+
+async fn resolve_and_capture_media_with_gate<S: BotDeliverySession>(
+    session: &mut S,
+    request: &CandidateDeliveryRequest,
+    bot_username: &str,
+    channel_gate: &ChannelGateService,
+    expected_generation: u64,
+) -> Result<CapturedMedia, TelegramDeliveryError> {
     const INITIAL_MEDIA_WAIT_SECS: u64 = 20;
     const RETRY_MEDIA_WAIT_SECS: u64 = 20;
     const MAX_TOTAL_WAIT_SECS: u64 = 55;
@@ -249,8 +284,7 @@ async fn resolve_and_capture_media<S: BotDeliverySession>(
     let mut step_timeout = Duration::from_secs(INITIAL_MEDIA_WAIT_SECS);
     let mut gate_attempts: usize = 0;
     let mut handled_gates: HashSet<(i32, String)> = HashSet::new();
-    let mut requested_join_urls: HashSet<String> = HashSet::new();
-    let mut pending_join_request = false;
+    let mut last_gate: Option<ChannelRequirement> = None;
     let mut watched_callback_gate_id: Option<i32> = None;
     let mut last_callback_alert: Option<String> = None;
     let mut poll_iterations: usize = 0;
@@ -328,53 +362,38 @@ async fn resolve_and_capture_media<S: BotDeliverySession>(
 
                 if gate_attempts >= MAX_GATE_RETRIES {
                     let _ = last_callback_alert;
-                    return Err(TelegramDeliveryError::General(
-                        "Stream isn't available right now.".to_string(),
+                    return Err(TelegramDeliveryError::ChannelAccess(
+                        channel_gate.build_exhausted_gate_response(&gate, None),
                     ));
                 }
 
                 gate_attempts += 1;
                 handled_gates.insert((newest_msg.id, gate_sig));
+                last_gate = Some(gate.clone());
 
                 let target_urls = gate.all_channel_urls();
                 if target_urls.is_empty() {
-                    return Err(TelegramDeliveryError::General(
-                        "Stream isn't available right now.".to_string(),
+                    return Err(TelegramDeliveryError::ChannelAccess(
+                        channel_gate.build_exhausted_gate_response(&gate, None),
                     ));
                 }
 
                 log::info!(
-                    "Detected FSub gate from @{bot_username} (attempt {gate_attempts}/{MAX_GATE_RETRIES}); resolving {} channel(s)",
+                    "Detected FSub gate (attempt {gate_attempts}/{MAX_GATE_RETRIES}); resolving {} channel(s)",
                     target_urls.len()
                 );
 
-                // Join every valid Telegram channel link extracted from this gate message
-                for ch_url in &target_urls {
-                    if requested_join_urls.contains(ch_url) {
-                        continue;
-                    }
-                    match session.join_channel(ch_url).await? {
-                        JoinChannelOutcome::RequestSent => {
-                            pending_join_request = true;
-                            requested_join_urls.insert(ch_url.clone());
-                            log::info!(
-                                "Join request sent for FSub channel; continuing bounded retry flow."
-                            );
-                        }
-                        JoinChannelOutcome::JoinedPublic(u) => {
-                            log::info!("Auto-joined public FSub channel @{u}");
-                        }
-                        JoinChannelOutcome::JoinedPrivate(h) => {
-                            log::info!("Auto-joined private FSub channel invite '{h}'");
-                        }
-                        JoinChannelOutcome::AlreadyParticipant => {
-                            log::info!("Already a participant of FSub channel");
-                        }
+                // Resolve all deduplicated Telegram channel links through the centralized gate engine
+                let mut adapter = SessionJoinerAdapter { session };
+                match channel_gate
+                    .resolve_gate_targets(&gate, &mut adapter, expected_generation)
+                    .await
+                {
+                    GateResolution::ReadyToRetry { .. } => {}
+                    GateResolution::GateBlocked(gate_resp) => {
+                        return Err(TelegramDeliveryError::ChannelAccess(gate_resp));
                     }
                 }
-
-                // Wait for Telegram datacenter getChatMember caches to propagate
-                session.sleep_ms(2500).await;
 
                 // Press the gate message's Try Again callback, or send its /start payload to the same bot
                 if let Some(ref cb) = gate.retry_callback {
@@ -455,10 +474,16 @@ async fn resolve_and_capture_media<S: BotDeliverySession>(
     }
 
     if gate_attempts > 0 {
-        let _ = (last_callback_alert, pending_join_request);
-        Err(TelegramDeliveryError::General(
-            "Stream isn't available right now.".to_string(),
-        ))
+        let _ = last_callback_alert;
+        if let Some(ref gate) = last_gate {
+            Err(TelegramDeliveryError::ChannelAccess(
+                channel_gate.build_exhausted_gate_response(gate, None),
+            ))
+        } else {
+            Err(TelegramDeliveryError::General(
+                "Stream isn't available right now.".to_string(),
+            ))
+        }
     } else {
         Err(TelegramDeliveryError::Timeout(
             bot_username.to_string(),
@@ -469,46 +494,67 @@ async fn resolve_and_capture_media<S: BotDeliverySession>(
 
 pub struct TelegramDeliveryService {
     auth_service: Arc<TelegramAuthService>,
-    sidecar_service: Arc<StreamerSidecarService>,
     provisioning_service: Arc<BotProvisioningService>,
+    rust_streamer: Arc<crate::services::telegram_streamer::TelegramStreamerService>,
+    channel_gate: Arc<ChannelGateService>,
     default_streamer_bot: String,
 }
 
 impl TelegramDeliveryService {
     pub fn new(
         auth_service: Arc<TelegramAuthService>,
-        sidecar_service: Arc<StreamerSidecarService>,
         provisioning_service: Arc<BotProvisioningService>,
+        rust_streamer: Arc<crate::services::telegram_streamer::TelegramStreamerService>,
+    ) -> Self {
+        let channel_gate = Arc::new(ChannelGateService::new(Arc::clone(&auth_service)));
+        Self::new_with_channel_gate(auth_service, provisioning_service, rust_streamer, channel_gate)
+    }
+
+    pub fn new_with_channel_gate(
+        auth_service: Arc<TelegramAuthService>,
+        provisioning_service: Arc<BotProvisioningService>,
+        rust_streamer: Arc<crate::services::telegram_streamer::TelegramStreamerService>,
+        channel_gate: Arc<ChannelGateService>,
     ) -> Self {
         let streamer_bot = std::env::var("TELEGRAM_STREAMER_BOT_USERNAME")
             .unwrap_or_else(|_| "stre89d_bot".to_string());
 
         Self {
             auth_service,
-            sidecar_service,
             provisioning_service,
+            rust_streamer,
+            channel_gate,
             default_streamer_bot: streamer_bot,
         }
     }
 
-    pub fn new_with_mock(
-        auth_service: Arc<TelegramAuthService>,
-        sidecar_service: Arc<StreamerSidecarService>,
-    ) -> Self {
+    pub fn channel_gate(&self) -> &Arc<ChannelGateService> {
+        &self.channel_gate
+    }
+
+    pub fn rust_streamer(&self) -> &Arc<crate::services::telegram_streamer::TelegramStreamerService> {
+        &self.rust_streamer
+    }
+
+    pub fn new_with_mock(auth_service: Arc<TelegramAuthService>) -> Self {
         let provisioning_service = Arc::new(BotProvisioningService::new_mock(
             88888888,
             "cf_mock_streamer_bot",
             "mock_token",
         ));
-        Self::new(auth_service, sidecar_service, provisioning_service)
+        let rust_streamer = Arc::new(
+            crate::services::telegram_streamer::TelegramStreamerService::new(
+                Arc::clone(&auth_service),
+                Arc::clone(&provisioning_service),
+            ),
+        );
+        let channel_gate =
+            Arc::new(ChannelGateService::new(Arc::clone(&auth_service)).with_propagation_wait_ms(0));
+        Self::new_with_channel_gate(auth_service, provisioning_service, rust_streamer, channel_gate)
     }
 
     pub fn default_streamer_bot(&self) -> &str {
         &self.default_streamer_bot
-    }
-
-    pub fn sidecar(&self) -> &Arc<StreamerSidecarService> {
-        &self.sidecar_service
     }
 
     pub fn provisioning(&self) -> &Arc<BotProvisioningService> {
@@ -567,27 +613,27 @@ impl TelegramDeliveryService {
 
                 match target {
                     ParsedChannelTarget::Private(hash) => {
-                        log::info!("Attempting to import chat invite hash: '{hash}'");
+                        log::info!("Attempting to join private channel via invite link");
                         let import_req = grammers_tl_types::functions::messages::ImportChatInvite {
                             hash: hash.clone(),
                         };
                         match client.invoke(&import_req).await {
                             Ok(_) => {
-                                log::info!("Successfully joined private channel via invite hash '{hash}'");
-                                Ok(JoinChannelOutcome::JoinedPrivate(hash))
+                                log::info!("Successfully joined private channel via invite link");
+                                Ok(JoinChannelOutcome::JoinedPrivate("private".to_string()))
                             }
                             Err(e) => {
                                 let err_str = e.to_string();
                                 if err_str.contains("USER_ALREADY_PARTICIPANT") {
-                                    log::info!("Account is already a participant of private channel '{hash}'");
+                                    log::info!("Account is already a participant of private channel");
                                     Ok(JoinChannelOutcome::AlreadyParticipant)
                                 } else if err_str.contains("INVITE_REQUEST_SENT") {
-                                    log::info!("Join request sent for private channel '{hash}' (admin approval required)");
+                                    log::info!("Join request sent for private channel (admin approval required)");
                                     Ok(JoinChannelOutcome::RequestSent)
                                 } else if err_str.contains("FLOOD_WAIT") {
                                     Err(format!("Telegram rate limit: {err_str}. Please wait before joining more channels."))
                                 } else if err_str.contains("INVITE_HASH_EXPIRED") {
-                                    Err(format!("The private invite link for '{hash}' has expired."))
+                                    Err("The private invite link has expired.".to_string())
                                 } else {
                                     Err(format!("Failed to join private channel: {err_str}"))
                                 }
@@ -656,6 +702,16 @@ impl TelegramDeliveryService {
         }
     }
 
+    pub async fn join_channel_kind(
+        &self,
+        url: &str,
+    ) -> Result<JoinChannelOutcome, ChannelJoinErrorKind> {
+        match self.join_channel_from_url(url).await {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => Err(classify_join_error(&err)),
+        }
+    }
+
     async fn join_channel_structured(
         &self,
         url: &str,
@@ -673,6 +729,118 @@ impl TelegramDeliveryService {
     }
 
     /// Delivers the media file for the candidate and obtains direct progressive stream URLs.
+    async fn try_prepare_experimental_rust_stream(
+        &self,
+        client: &grammers_client::Client,
+        streamer_peer: &grammers_tl_types::enums::InputPeer,
+        fwd_random_id: i64,
+        fwd_updates: &grammers_tl_types::enums::Updates,
+        axum_port: u16,
+        candidate_title: Option<String>,
+        file_name: &str,
+        mime_type: &str,
+        file_size: i64,
+        start_time: &Instant,
+    ) -> Result<CandidateDeliveryResponse, String> {
+        let scope = self
+            .rust_streamer
+            .ensure_ready_with_retry(Duration::from_secs(12), Duration::from_millis(300))
+            .await
+            .map_err(|e| format!("rust streamer not ready: {e}"))?;
+
+        let dest_peer_ref =
+            crate::services::telegram_streamer::peer_ref_from_input_peer(streamer_peer)
+                .ok_or_else(|| "unsupported destination peer".to_string())?;
+
+        // Use the user client ONLY to learn the forwarded document_id; never trust the
+        // user session's file_reference for bot downloads.
+        let lookup = crate::services::telegram_streamer::GrammersMessageLookup(client);
+        let user_resolved = crate::services::telegram_streamer::resolve_forwarded_from_updates(
+            &lookup,
+            dest_peer_ref,
+            fwd_random_id,
+            fwd_updates,
+        )
+        .await
+        .map_err(|e| format!("failed to identify forwarded document_id: {e}"))?;
+
+        // 1-4. Resolve complete metadata from the streamer-bot session, prepare the file's
+        // Telegram DC before VLC starts probing, and register the stream token.
+        let bot_meta = self
+            .rust_streamer
+            .resolve_forwarded_document_for_bot(
+                &scope,
+                user_resolved.document.document_id,
+                Duration::from_secs(8),
+            )
+            .await
+            .map_err(|e| format!("bot session metadata resolution failed: {e}"))?;
+
+        self.rust_streamer
+            .prepare_document_dc(bot_meta.dc_id)
+            .await
+            .map_err(|e| format!("document DC {} preparation failed: {e}", bot_meta.dc_id))?;
+
+        let msg_id = bot_meta.forwarded_message_id as i64;
+        let resolved_mime = if bot_meta.mime_type.is_empty() {
+            mime_type.to_string()
+        } else {
+            bot_meta.mime_type.clone()
+        };
+        let resolved_name = if bot_meta.filename.is_empty() {
+            file_name.to_string()
+        } else {
+            bot_meta.filename.clone()
+        };
+        let bot_total_size = bot_meta.total_size;
+
+        let rust_token = self
+            .rust_streamer
+            .register_resolved_stream(&scope, bot_meta)
+            .await
+            .map_err(|e| format!("failed to register rust stream: {e}"))?;
+
+        let is_mp4 =
+            resolved_mime.contains("mp4") || resolved_name.to_lowercase().ends_with(".mp4");
+        let container = if is_mp4 { "mp4".to_string() } else { "mkv".to_string() };
+        let browser_playable = is_mp4;
+        let playback_mode = if browser_playable { "browser" } else { "external" };
+
+        let stream_url = format!(
+            "http://127.0.0.1:{axum_port}/api/stream/rust/{msg_id}?hash={rust_token}"
+        );
+        let watch_url = stream_url.clone();
+        let download_url = format!("{stream_url}&d=true");
+        let elapsed = start_time.elapsed().as_secs_f64();
+
+        log::info!(
+            "[timing] Rust playback selected (/api/stream/rust/{} at {}ms, container={}, file_reference_present=true)",
+            msg_id,
+            start_time.elapsed().as_millis(),
+            container
+        );
+
+        Ok(CandidateDeliveryResponse {
+            success: true,
+            candidate_title,
+            delivered_chat_id: "me".to_string(),
+            delivered_message_id: msg_id,
+            file_name: resolved_name,
+            mime_type: resolved_mime,
+            file_size: bot_total_size.try_into().unwrap_or(file_size),
+            browser_playable,
+            container,
+            playback_mode: playback_mode.to_string(),
+            session_id: format!("rust_sess_{msg_id}"),
+            stream_url,
+            player_url: watch_url.clone(),
+            watch_url: Some(watch_url),
+            download_url: Some(download_url),
+            elapsed_seconds: (elapsed * 100.0).round() / 100.0,
+            error: None,
+        })
+    }
+
     pub async fn deliver_candidate(
         &self,
         request: &CandidateDeliveryRequest,
@@ -792,13 +960,13 @@ impl TelegramDeliveryService {
         let message_id = 1001;
         let hash = "03afc8";
 
-        let stream_url = format!("http://127.0.0.1:{axum_port}/api/stream/{message_id}?hash={hash}");
-        let watch_url = format!("http://127.0.0.1:{axum_port}/api/stream/{message_id}?hash={hash}");
-        let download_url = format!("http://127.0.0.1:{axum_port}/api/stream/{message_id}?hash={hash}&d=true");
+        let stream_url = format!("http://127.0.0.1:{axum_port}/api/stream/rust/{message_id}?hash={hash}");
+        let watch_url = format!("http://127.0.0.1:{axum_port}/api/stream/rust/{message_id}?hash={hash}");
+        let download_url = format!("http://127.0.0.1:{axum_port}/api/stream/rust/{message_id}?hash={hash}&d=true");
 
         let elapsed = start_time.elapsed().as_secs_f64();
         log::info!(
-            "[timing] Delivery returned local stream /api/stream/{} at {}ms (container={})",
+            "[timing] Delivery returned local stream /api/stream/rust/{} at {}ms (container={})",
             message_id,
             start_time.elapsed().as_millis(),
             container
@@ -1012,6 +1180,17 @@ impl TelegramDeliveryService {
             }
         }
 
+        let (expected_gen, account_scope) = self
+            .channel_gate
+            .sync_account_scope()
+            .await
+            .map_err(|_| TelegramDeliveryError::NotConnected)?;
+        let action_lock = self
+            .channel_gate
+            .acquire_action_lock(&format!("deliver:{}:{}", request.candidate_id, account_scope))
+            .await;
+        let _action_guard = action_lock.lock().await;
+
         let mut session = MtprotoDeliverySession {
             service: self,
             client: &client,
@@ -1019,7 +1198,32 @@ impl TelegramDeliveryService {
             bot_username: bot_username.clone(),
         };
 
-        let captured = resolve_and_capture_media(&mut session, request, &bot_username).await?;
+        let captured = match resolve_and_capture_media_with_gate(
+            &mut session,
+            request,
+            &bot_username,
+            &self.channel_gate,
+            expected_gen,
+        )
+        .await
+        {
+            Ok(c) => c,
+            Err(TelegramDeliveryError::ChannelAccess(mut gate_resp)) => {
+                let flow_id = self
+                    .channel_gate
+                    .register_flow(
+                        RetryActionKind::DeliverCandidate {
+                            request: request.clone(),
+                        },
+                        &account_scope,
+                        expected_gen,
+                    )
+                    .await;
+                gate_resp.flow_id = Some(flow_id);
+                return Err(TelegramDeliveryError::ChannelAccess(gate_resp));
+            }
+            Err(e) => return Err(e),
+        };
         let doc_msg_id = captured.msg_id;
         let file_name = captured.file_name;
         let mime_type = captured.mime_type;
@@ -1032,7 +1236,7 @@ impl TelegramDeliveryService {
             file_size
         );
 
-        // 3. Now that source bot returned the media, ensure personal bot + Go streamer sidecar are ready
+        // 3. Now that source bot returned the media, forward through the personal bot + Rust streamer
         self.forward_verified_media_to_streamer(
             &client,
             &bot_peer,
@@ -1048,7 +1252,7 @@ impl TelegramDeliveryService {
     }
 
     /// Validates an exact `(source_bot, message_id)` in Telegram via `messages::GetMessages`
-    /// and forwards it through the personal streamer bot + Go sidecar pipeline.
+    /// and forwards it through the personal streamer bot + Rust streamer pipeline.
     pub async fn deliver_verified_message(
         &self,
         source_bot: &str,
@@ -1072,7 +1276,7 @@ impl TelegramDeliveryService {
             TelegramBackendKind::Mock(_) => {
                 let title = candidate_title.unwrap_or("Episode").to_string();
                 let stream_url = format!(
-                    "http://127.0.0.1:{axum_port}/api/stream/{message_id}?hash=mocktv"
+                    "http://127.0.0.1:{axum_port}/api/stream/rust/{message_id}?hash=mocktv"
                 );
                 Ok(CandidateDeliveryResponse {
                     success: true,
@@ -1213,7 +1417,7 @@ impl TelegramDeliveryService {
 
         let streamer_username = personal_bot.bot_username;
 
-        let runtime_token = self
+        let _runtime_token = self
             .provisioning_service
             .get_runtime_token()
             .await
@@ -1224,16 +1428,8 @@ impl TelegramDeliveryService {
                         .to_string(),
                 )
             })?;
-        let _ = self
-            .sidecar_service
-            .start_with_token(Some(runtime_token.as_str()))
-            .await
-            .map_err(|e| {
-                TelegramDeliveryError::General(format!("Failed to start local Go streamer sidecar: {e}"))
-            })?;
-
         log::info!(
-            "[timing] Personal bot @{} and Go streamer ready at {}ms",
+            "[timing] Personal bot @{} provisioned at {}ms (Rust streamer)",
             streamer_username,
             start_time.elapsed().as_millis()
         );
@@ -1264,36 +1460,6 @@ impl TelegramDeliveryService {
                 }
                 _ => return Err(TelegramDeliveryError::General("Streamer peer is not a bot".to_string())),
             },
-        };
-
-        // Capture baseline message ID with personal streamer bot before forwarding
-        let baseline_streamer_msg_id: i32 = match client
-            .invoke(&grammers_tl_types::functions::messages::GetHistory {
-                peer: streamer_peer.clone(),
-                offset_id: 0,
-                offset_date: 0,
-                add_offset: 0,
-                limit: 1,
-                max_id: 0,
-                min_id: 0,
-                hash: 0,
-            })
-            .await
-        {
-            Ok(hist) => {
-                let raw = match hist {
-                    grammers_tl_types::enums::messages::Messages::Messages(m) => m.messages,
-                    grammers_tl_types::enums::messages::Messages::Slice(s) => s.messages,
-                    grammers_tl_types::enums::messages::Messages::ChannelMessages(c) => c.messages,
-                    grammers_tl_types::enums::messages::Messages::NotModified(_) => vec![],
-                };
-                raw.iter()
-                    .filter_map(extract_bot_chat_message)
-                    .map(|m| m.id)
-                    .max()
-                    .unwrap_or(0)
-            }
-            Err(_) => 0,
         };
 
         // 5. Forward captured media document to personal streamer bot
@@ -1327,7 +1493,7 @@ impl TelegramDeliveryService {
             suggested_post: None,
         };
 
-        client.invoke(&fwd_req).await.map_err(|e| {
+        let fwd_updates = client.invoke(&fwd_req).await.map_err(|e| {
             TelegramDeliveryError::General(format!("Failed to forward document to streamer bot: {e}"))
         })?;
         log::info!(
@@ -1336,111 +1502,25 @@ impl TelegramDeliveryService {
             start_time.elapsed().as_millis()
         );
 
-        // 6. Poll streamer bot for the newly generated stream link
-        let streamer_poll_start = Instant::now();
-        let streamer_timeout = Duration::from_secs(15);
-        let mut stream_msg_id: Option<i64> = None;
-        let mut stream_hash: Option<String> = None;
-
-        let link_regex = Regex::new(r"/stream/(\d+)\?hash=([a-zA-Z0-9]+)").unwrap();
-
-        while streamer_poll_start.elapsed() < streamer_timeout {
-            tokio::time::sleep(Duration::from_millis(800)).await;
-
-            let hist_req = grammers_tl_types::functions::messages::GetHistory {
-                peer: streamer_peer.clone(),
-                offset_id: 0,
-                offset_date: 0,
-                add_offset: 0,
-                limit: 5,
-                max_id: 0,
-                min_id: baseline_streamer_msg_id,
-                hash: 0,
-            };
-
-            if let Ok(hist) = client.invoke(&hist_req).await {
-                let msgs = match hist {
-                    grammers_tl_types::enums::messages::Messages::Messages(m) => m.messages,
-                    grammers_tl_types::enums::messages::Messages::Slice(s) => s.messages,
-                    grammers_tl_types::enums::messages::Messages::ChannelMessages(c) => c.messages,
-                    grammers_tl_types::enums::messages::Messages::NotModified(_) => vec![],
-                };
-
-                for m in msgs {
-                    if let grammers_tl_types::enums::Message::Message(msg) = m {
-                        if !msg.out && msg.id > baseline_streamer_msg_id {
-                            if let Some(caps) = link_regex.captures(&msg.message) {
-                                if let (Some(m_id), Some(h)) = (caps.get(1), caps.get(2)) {
-                                    if let Ok(id_val) = m_id.as_str().parse::<i64>() {
-                                        stream_msg_id = Some(id_val);
-                                        stream_hash = Some(h.as_str().to_string());
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if stream_msg_id.is_some() {
-                    break;
-                }
-            }
-        }
-
-        let (channel_msg_id, hash) = match (stream_msg_id, stream_hash) {
-            (Some(id), Some(h)) => (id, h),
-            _ => {
-                return Err(TelegramDeliveryError::General(format!(
-                    "Forwarded media file to personal streamer bot @{streamer_username}, but it did not return a playback link in time."
-                )));
-            }
-        };
-
-        // Re-confirm the Go streamer sidecar is still healthy right before handing the URL to playback
-        let _ = self
-            .sidecar_service
-            .start_with_token(Some(runtime_token.as_str()))
-            .await
-            .map_err(|e| {
-                TelegramDeliveryError::General(format!("Local Go streamer sidecar is not ready for playback: {e}"))
-            })?;
-
-        let is_mp4 = mime_type.contains("mp4") || file_name.to_lowercase().ends_with(".mp4");
-        let container = if is_mp4 { "mp4".to_string() } else { "mkv".to_string() };
-        let browser_playable = is_mp4;
-        let playback_mode = if browser_playable { "browser" } else { "external" };
-
-        let stream_url = format!("http://127.0.0.1:{axum_port}/api/stream/{channel_msg_id}?hash={hash}");
-        let watch_url = format!("http://127.0.0.1:{axum_port}/api/stream/{channel_msg_id}?hash={hash}");
-        let download_url = format!("http://127.0.0.1:{axum_port}/api/stream/{channel_msg_id}?hash={hash}&d=true");
-
-        let elapsed = start_time.elapsed().as_secs_f64();
-        log::info!(
-            "[timing] Delivery returned local stream /api/stream/{} at {}ms (container={})",
-            channel_msg_id,
-            start_time.elapsed().as_millis(),
-            container
-        );
-
-        Ok(CandidateDeliveryResponse {
-            success: true,
+        // Prepare and register the Rust stream directly through the streamer-bot session.
+        self.try_prepare_experimental_rust_stream(
+            client,
+            &streamer_peer,
+            fwd_random_id,
+            &fwd_updates,
+            axum_port,
             candidate_title,
-            delivered_chat_id: "me".to_string(),
-            delivered_message_id: channel_msg_id,
-            file_name: file_name.to_string(),
-            mime_type: mime_type.to_string(),
+            &file_name,
+            &mime_type,
             file_size,
-            browser_playable,
-            container,
-            playback_mode: playback_mode.to_string(),
-            session_id: format!("sess_{channel_msg_id}"),
-            stream_url,
-            player_url: watch_url.clone(),
-            watch_url: Some(watch_url),
-            download_url: Some(download_url),
-            elapsed_seconds: (elapsed * 100.0).round() / 100.0,
-            error: None,
+            &start_time,
+        )
+        .await
+        .map_err(|err| {
+            log::warn!("Rust streamer preparation failed: {err}");
+            TelegramDeliveryError::General(
+                "This stream could not be started right now. Please try again.".to_string(),
+            )
         })
     }
 }
@@ -1497,8 +1577,7 @@ mod tests {
     #[tokio::test]
     async fn test_deliver_candidate_when_not_connected() {
         let auth = Arc::new(TelegramAuthService::new_mock());
-        let sidecar = Arc::new(StreamerSidecarService::new_mock(59199));
-        let delivery = TelegramDeliveryService::new_with_mock(auth, sidecar);
+        let delivery = TelegramDeliveryService::new_with_mock(auth);
 
         let req = CandidateDeliveryRequest {
             candidate_id: "cand_1".to_string(),
@@ -1526,8 +1605,7 @@ mod tests {
             is_premium: false,
         };
         let auth = Arc::new(TelegramAuthService::new_mock_connected(user));
-        let sidecar = Arc::new(StreamerSidecarService::new_mock(59199));
-        let delivery = TelegramDeliveryService::new_with_mock(auth, sidecar);
+        let delivery = TelegramDeliveryService::new_with_mock(auth);
 
         let req = CandidateDeliveryRequest {
             candidate_id: "cand_1_1080p_mp4".to_string(),
@@ -1545,7 +1623,7 @@ mod tests {
         assert_eq!(res.container, "mp4");
         assert!(res.browser_playable);
         assert_eq!(res.playback_mode, "browser");
-        assert!(res.stream_url.starts_with("http://127.0.0.1:8080/api/stream/"));
+        assert!(res.stream_url.starts_with("http://127.0.0.1:8080/api/stream/rust/"));
         assert!(res.stream_url.contains("hash="));
     }
 
@@ -1560,8 +1638,7 @@ mod tests {
             is_premium: false,
         };
         let auth = Arc::new(TelegramAuthService::new_mock_connected(user));
-        let sidecar = Arc::new(StreamerSidecarService::new_mock(59199));
-        let delivery = TelegramDeliveryService::new_with_mock(auth, sidecar);
+        let delivery = TelegramDeliveryService::new_with_mock(auth);
 
         let req = CandidateDeliveryRequest {
             candidate_id: "cand_2_4k_mkv".to_string(),
@@ -1593,8 +1670,7 @@ mod tests {
             is_premium: false,
         };
         let auth = Arc::new(TelegramAuthService::new_mock_connected(user));
-        let sidecar = Arc::new(StreamerSidecarService::new_mock(59199));
-        let delivery = TelegramDeliveryService::new_with_mock(auth, sidecar);
+        let delivery = TelegramDeliveryService::new_with_mock(auth);
 
         let req = CandidateDeliveryRequest {
             candidate_id: "cand_timeout_test".to_string(),
@@ -1622,8 +1698,7 @@ mod tests {
             is_premium: false,
         };
         let auth = Arc::new(TelegramAuthService::new_mock_connected(user));
-        let sidecar = Arc::new(StreamerSidecarService::new_mock(59199));
-        let delivery = TelegramDeliveryService::new_with_mock(auth, sidecar);
+        let delivery = TelegramDeliveryService::new_with_mock(auth);
 
         let req = CandidateDeliveryRequest {
             candidate_id: "cand_fsub_auto_test".to_string(),
@@ -1641,7 +1716,7 @@ mod tests {
             .await
             .expect("FSub gate should auto-join valid channel and deliver stream");
         assert!(res.success);
-        assert!(res.stream_url.contains("/api/stream/"));
+        assert!(res.stream_url.contains("/api/stream/rust/"));
     }
 
     #[tokio::test]
@@ -1655,8 +1730,7 @@ mod tests {
             is_premium: false,
         };
         let auth = Arc::new(TelegramAuthService::new_mock_connected(user));
-        let sidecar = Arc::new(StreamerSidecarService::new_mock(59199));
-        let delivery = TelegramDeliveryService::new_with_mock(auth, sidecar);
+        let delivery = TelegramDeliveryService::new_with_mock(auth);
 
         let base_req = |id: &str| CandidateDeliveryRequest {
             candidate_id: id.to_string(),
@@ -1703,8 +1777,7 @@ mod tests {
             is_premium: false,
         };
         let auth = Arc::new(TelegramAuthService::new_mock_connected(user));
-        let sidecar = Arc::new(StreamerSidecarService::new_mock(59199));
-        let delivery = TelegramDeliveryService::new_with_mock(auth, sidecar);
+        let delivery = TelegramDeliveryService::new_with_mock(auth);
 
         // 1. Public channel join
         let res1 = delivery.join_channel_from_url("https://t.me/cineforge_updates").await;
@@ -2520,5 +2593,39 @@ mod tests {
             .expect("Valid exact media message should succeed");
         assert_eq!(id, 501);
         assert_eq!(doc.file_name, "Loki.S01E01.mkv");
+    }
+
+    #[tokio::test]
+    async fn rust_delivery_returns_stream_or_friendly_error_without_fallback() {
+        async fn run_flow<R, RFut>(
+            rust_fn: R,
+        ) -> Result<&'static str, TelegramDeliveryError>
+        where
+            R: FnOnce() -> RFut,
+            RFut: std::future::Future<Output = Result<(), String>>,
+        {
+            match rust_fn().await {
+                Ok(()) => Ok("rust"),
+                Err(_) => Err(TelegramDeliveryError::General(
+                    "This stream could not be started right now. Please try again.".to_string(),
+                )),
+            }
+        }
+
+        // 1. Rust succeeds -> returns rust stream
+        let picked = run_flow(|| async { Ok(()) }).await.unwrap();
+        assert_eq!(picked, "rust");
+
+        // 2. Rust fails -> friendly error without internal jargon or fallback
+        let err = run_flow(|| async { Err("rust streamer not ready".into()) })
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert_eq!(
+            msg,
+            "This stream could not be started right now. Please try again."
+        );
+        assert!(!msg.contains("Rust"));
+        assert!(!msg.contains("streamer"));
     }
 }

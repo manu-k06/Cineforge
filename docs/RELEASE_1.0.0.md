@@ -1,4 +1,4 @@
-# Cineforge 1.0.0 Release Notes & Build Preparation
+# Cineforge 1.2.0 Release Notes & Build Preparation
 
 ## Canonical Database Migrations
 
@@ -16,21 +16,9 @@
 
 ---
 
-## Required Local Sidecar Binary (`fsb`)
+## Native Rust streaming
 
-`src-tauri/tauri.conf.json` bundles `binaries/fsb` as a Tauri `externalBin`. Raw `.exe` binaries remain ignored by `.gitignore` (`*.exe`) and are not committed to Git history.
-
-Before running `npm run tauri:build` on a fresh clone, place the verified Windows binary at:
-
-- **Path**: `src-tauri/binaries/fsb-x86_64-pc-windows-msvc.exe`
-- **Size**: `49,570,304` bytes (`47.27 MiB`)
-- **SHA-256**: `625154E20370F9A5D20DD9BF342168E5CF586D95632539678E5942E5BB2F6109`
-
-Verify locally in PowerShell before building:
-
-```powershell
-Get-FileHash src-tauri\binaries\fsb-x86_64-pc-windows-msvc.exe -Algorithm SHA256
-```
+Playback uses the native Rust Telegram streamer bundled in the desktop application. No external sidecar binary or executable is required for a fresh clone or release build.
 
 ---
 
@@ -46,7 +34,7 @@ npm run build --prefix frontend
 npm --prefix cloud/worker run typecheck
 npm --prefix cloud/admin-web run build
 
-# Desktop 1.0.0 release installers (requires fsb-x86_64-pc-windows-msvc.exe)
+# Desktop 1.2.0 release installers
 npm run tauri:build
 ```
 

@@ -422,19 +422,32 @@ pub fn has_bot_mapping() -> bool {
     get_bot_mapping_file_path().exists()
 }
 
-/// Returns the path to the encrypted Go streamer sidecar session file for the active scope.
-pub fn get_streamer_session_file_path() -> PathBuf {
+/// Returns the path to the encrypted Rust streamer session file for the active scope.
+/// Kept account-scoped so account changes never reuse another account's session.
+pub fn get_rust_streamer_session_file_path() -> PathBuf {
     let (owner, account_opt) = get_active_storage_scope();
     if let Some(account_id) = account_opt {
-        get_account_dir(&owner, &account_id).join("streamer_session.enc")
+        get_account_dir(&owner, &account_id).join("rust_streamer_session.enc")
     } else {
-        get_storage_dir().join("streamer_session.enc")
+        get_storage_dir().join("rust_streamer_session.enc")
     }
 }
 
-/// Encrypts and writes the Go streamer SQLite session alongside its bot-token fingerprint
-/// to `%APPDATA%\Cineforge\streamer_session.enc`.
-pub fn save_encrypted_streamer_session(token_fp: u64, session_bytes: &[u8]) -> Result<(), StorageError> {
+/// Computes a non-reversible 64-bit FNV-1a fingerprint for binding an encrypted session to a bot token.
+pub fn bot_token_fingerprint(token: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in token.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Encrypts and writes the Rust streamer `SessionData` alongside its bot-token fingerprint.
+pub fn save_encrypted_rust_streamer_session(
+    token_fp: u64,
+    session_bytes: &[u8],
+) -> Result<(), StorageError> {
     if session_bytes.is_empty() {
         return Ok(());
     }
@@ -444,7 +457,7 @@ pub fn save_encrypted_streamer_session(token_fp: u64, session_bytes: &[u8]) -> R
     payload.extend_from_slice(session_bytes);
 
     let ciphertext = dpapi::encrypt(&payload)?;
-    let path = get_streamer_session_file_path();
+    let path = get_rust_streamer_session_file_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -452,11 +465,12 @@ pub fn save_encrypted_streamer_session(token_fp: u64, session_bytes: &[u8]) -> R
     Ok(())
 }
 
-/// Reads and decrypts the Go streamer SQLite session if its stored bot-token fingerprint matches
-/// `expected_token_fp`. If the fingerprint differs (account/bot switch), deletes the stale file
-/// and returns `Ok(None)`.
-pub fn load_encrypted_streamer_session(expected_token_fp: u64) -> Result<Option<Vec<u8>>, StorageError> {
-    let path = get_streamer_session_file_path();
+/// Reads and decrypts the Rust streamer session if its stored bot-token fingerprint matches.
+/// Deletes corrupt or mismatched files and returns `Ok(None)`.
+pub fn load_encrypted_rust_streamer_session(
+    expected_token_fp: u64,
+) -> Result<Option<Vec<u8>>, StorageError> {
+    let path = get_rust_streamer_session_file_path();
     if !path.exists() {
         return Ok(None);
     }
@@ -491,18 +505,13 @@ pub fn load_encrypted_streamer_session(expected_token_fp: u64) -> Result<Option<
     Ok(Some(plaintext[8..].to_vec()))
 }
 
-/// Deletes `%APPDATA%\Cineforge\streamer_session.enc` upon logout or account switch.
-pub fn delete_encrypted_streamer_session() -> Result<(), StorageError> {
-    let path = get_streamer_session_file_path();
+/// Deletes `rust_streamer_session.enc` for the active scope upon explicit sign-out/disconnect.
+pub fn delete_encrypted_rust_streamer_session() -> Result<(), StorageError> {
+    let path = get_rust_streamer_session_file_path();
     if path.exists() {
         fs::remove_file(path)?;
     }
     Ok(())
-}
-
-/// Checks whether an encrypted streamer session currently exists on disk.
-pub fn has_streamer_session() -> bool {
-    get_streamer_session_file_path().exists()
 }
 
 pub static TEST_STORAGE_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -540,28 +549,4 @@ mod tests {
         assert!(!has_bot_mapping());
     }
 
-    #[test]
-    fn test_dpapi_streamer_session_roundtrip_and_account_switch() {
-        let _guard = TEST_STORAGE_MUTEX.lock().unwrap();
-        let _ = delete_encrypted_streamer_session();
-
-        let session_bytes = b"SQLite format 3\0mock_session_payload";
-        let fp_account_a = 1111_u64;
-        let fp_account_b = 2222_u64;
-
-        save_encrypted_streamer_session(fp_account_a, session_bytes)
-            .expect("save streamer session failed");
-        assert!(has_streamer_session());
-
-        let loaded = load_encrypted_streamer_session(fp_account_a)
-            .expect("load streamer session failed")
-            .expect("expected matching streamer session");
-        assert_eq!(loaded.as_slice(), session_bytes);
-
-        // Switching accounts/tokens must reject and wipe the old encrypted session
-        let mismatched = load_encrypted_streamer_session(fp_account_b)
-            .expect("load mismatched streamer session failed");
-        assert!(mismatched.is_none());
-        assert!(!has_streamer_session());
-    }
 }

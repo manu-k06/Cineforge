@@ -13,7 +13,6 @@ pub struct CandidateDeliveryRequest {
     /// Optional user-consented channel invite or username link to join and clear an FSub gate.
     pub auto_join_channel: Option<String>,
 }
-
 /// Response payload from candidate delivery containing stream and player URLs.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CandidateDeliveryResponse {
@@ -34,15 +33,4 @@ pub struct CandidateDeliveryResponse {
     pub download_url: Option<String>,
     pub elapsed_seconds: f64,
     pub error: Option<String>,
-}
-
-/// Status of the Go streamer sidecar process.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
-#[serde(tag = "status", content = "details")]
-pub enum StreamerStatus {
-    Stopped,
-    Starting,
-    Running { port: u16, host: String, pid: u32 },
-    Exited { code: Option<i32> },
-    Failed { error: String },
 }

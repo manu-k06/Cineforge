@@ -8,12 +8,13 @@
     "build": "vite build",
     "lint": "oxlint",
     "preview": "vite preview",
-    "test": "node test_api_routing.mjs"
+    "test": "node test_api_routing.mjs && node test_stream_reconnect_and_cursor.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.116.0",
     "@tauri-apps/api": "^2.12.5",
     "@tauri-apps/plugin-deep-link": "^2.6.3",
+    "@tauri-apps/plugin-opener": "^2.7.3",
     "lucide-react": "^1.47.0",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",

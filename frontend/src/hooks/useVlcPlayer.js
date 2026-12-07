@@ -136,6 +136,11 @@ export function useVlcPlayer({
     }
   }, [])
 
+  const handleMouseMoveRef = useRef(handleMouseMove)
+  useEffect(() => {
+    handleMouseMoveRef.current = handleMouseMove
+  }, [handleMouseMove])
+
   const latestEventDepsRef = useRef({
     candidate,
     group,
@@ -226,7 +231,7 @@ export function useVlcPlayer({
       })
 
       await register('vlc://surface-mousemove', () => {
-        setControlsVisible(true)
+        handleMouseMoveRef.current?.()
       })
     }
 
@@ -245,7 +250,18 @@ export function useVlcPlayer({
   const pendingStopTimerRef = useRef(null)
 
   useEffect(() => {
-    if (!isTauri() || !streamUrl) return
+    if (!isTauri()) return
+    if (!streamUrl) {
+      if (pendingStopTimerRef.current) {
+        clearTimeout(pendingStopTimerRef.current)
+        pendingStopTimerRef.current = null
+      }
+      if (activeLoadedStreamRef.current) {
+        activeLoadedStreamRef.current = null
+        invoke('vlc_stop').catch(() => {})
+      }
+      return
+    }
     const startMs =
       initialProgressSeconds && initialProgressSeconds > 0
         ? Math.round(initialProgressSeconds * 1000)

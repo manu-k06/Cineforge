@@ -253,7 +253,10 @@ export async function deliverTvEpisode(tvSessionId, candidateId) {
     return await response.json()
   }
   const errJson = await response.json().catch(() => ({}))
-  throw new Error(errJson.detail || `TV episode delivery failed (HTTP ${response.status})`)
+  const error = new Error(errJson.detail || errJson.message || `TV episode delivery failed (HTTP ${response.status})`)
+  error.status = response.status
+  error.channelAccess = errJson.channel_access || (errJson.status && errJson.channels ? errJson : null)
+  throw error
 }
 
 export async function searchTmdbTitles(query, mediaType = 'all', page = 1) {
@@ -338,23 +341,26 @@ export async function getSearchSuggestions(query, limit = 6) {
   return []
 }
 
-export async function joinFsubChannel(channelUrl) {
+export async function retryChannelGate(flowId) {
   await resolveApiBase()
   if (!API_BASE) {
-    throw new Error('API server not connected')
+    throw new Error('Local Cineforge service is offline.')
   }
-  const response = await fetch(`${API_BASE}/api/search/fsub/join`, {
+  const response = await fetch(`${API_BASE}/api/search/channel-gate/retry`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ channel_url: channelUrl }),
+    body: JSON.stringify({ flow_id: flowId }),
   })
-  if (!response.ok) {
-    const errJson = await response.json().catch(() => ({}))
-    throw new Error(errJson.detail || `Failed to join channel with status ${response.status}`)
+  if (response.ok) {
+    return await response.json()
   }
-  return await response.json()
+  const errJson = await response.json().catch(() => ({}))
+  const error = new Error(errJson.detail || errJson.message || `Retry failed (HTTP ${response.status})`)
+  error.status = response.status
+  error.channelAccess = errJson.channel_access || (errJson.status && errJson.channels ? errJson : null)
+  throw error
 }
 
 export async function deliverCandidate(candidate) {
@@ -386,10 +392,11 @@ export async function deliverCandidate(candidate) {
 
       if (isDesktopApp()) {
         const errJson = await response.json().catch(() => ({}))
-        const error = new Error(errJson.detail || `Candidate media delivery failed with status ${response.status}`)
+        const error = new Error(errJson.detail || errJson.message || `Candidate media delivery failed with status ${response.status}`)
         error.status = response.status
         error.code = errJson.code
         error.channel_requirement = errJson.channel_requirement
+        error.channelAccess = errJson.channel_access || (errJson.status && errJson.channels ? errJson : null)
         throw error
       }
     } catch (err) {
@@ -1196,7 +1203,15 @@ export async function disconnectTelegram({ accountId = null, removeAll = false }
     const errData = await res.json().catch(() => ({}))
     throw new Error(errData.message || `Failed to disconnect: HTTP ${res.status}`)
   }
-  return await res.json()
+  const data = await res.json()
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.dispatchEvent === 'function' &&
+    typeof CustomEvent === 'function'
+  ) {
+    window.dispatchEvent(new CustomEvent('cineforge-telegram-session-changed', { detail: data }))
+  }
+  return data
 }
 
 export async function getTelegramAccounts() {
@@ -1227,7 +1242,15 @@ export async function switchTelegramAccount(accountId) {
     const errData = await res.json().catch(() => ({}))
     throw new Error(errData.message || `Failed to switch Telegram account: HTTP ${res.status}`)
   }
-  return await res.json()
+  const data = await res.json()
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.dispatchEvent === 'function' &&
+    typeof CustomEvent === 'function'
+  ) {
+    window.dispatchEvent(new CustomEvent('cineforge-telegram-session-changed', { detail: data }))
+  }
+  return data
 }
 
 export async function reconnectTelegramAccount(accountId) {
