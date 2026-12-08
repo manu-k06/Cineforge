@@ -7,12 +7,11 @@ use thiserror::Error;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::models::search::{
-    ChannelGateResponse, ChannelRequirement, SearchCandidate, SearchPaginationInfo,
-    TvBotStepResponse, TvEpisodesPollResponse, TvStepKind, TvStepOption, TvStepRequest,
+    ChannelRequirement, SearchCandidate, SearchPaginationInfo, TvBotStepResponse,
+    TvEpisodesPollResponse, TvStepKind, TvStepOption, TvStepRequest,
 };
 use crate::services::channel_gate::{
-    ChannelJoinErrorKind, ChannelJoiner, GateBoxFuture, GateResolution, RetryActionKind,
-    MAX_GATE_RETRIES,
+    ChannelJoinErrorKind, ChannelJoiner, GateBoxFuture, GateResolution, MAX_GATE_RETRIES,
 };
 use crate::services::sanitize::sanitize_movie_query;
 use crate::services::telegram_auth::{TelegramAuthService, TelegramBackendKind};
@@ -232,7 +231,6 @@ impl TelegramTvSearchService {
                     cursor_msg_id: step_msg_id,
                     pagination: None,
                     channel_requirement: None,
-                    channel_access: None,
                 })
             }
             TelegramBackendKind::Mtproto(mtproto) => {
@@ -369,11 +367,10 @@ impl TelegramTvSearchService {
                     }
                 }
 
-                // If the bot returned a channel-membership gate during TV search, auto-join & retry boundedly.
-                let mut tv_channel_access: Option<ChannelGateResponse> = None;
+                // If the bot returned a channel-membership gate during TV search, auto-join & retry internally.
                 if let Some(gate) = parsed.channel_requirement.clone() {
                     let gate_svc = self.delivery_service.channel_gate();
-                    if let Ok((expected_gen, account_scope)) = gate_svc.sync_account_scope().await {
+                    if let Ok((expected_gen, _)) = gate_svc.sync_account_scope().await {
                         let mut current_gate = gate;
                         let mut handled_gates = std::collections::HashSet::new();
                         for attempt in 1..=MAX_GATE_RETRIES {
@@ -384,21 +381,10 @@ impl TelegramTvSearchService {
                                 current_gate.retry_start_payload
                             );
                             if !handled_gates.insert(sig) {
-                                let flow_id = gate_svc
-                                    .register_flow(
-                                        RetryActionKind::TvSearch {
-                                            query: clean_query.to_string(),
-                                            year: target_year,
-                                            media_type: target_media_type.map(ToString::to_string),
-                                        },
-                                        &account_scope,
-                                        expected_gen,
-                                    )
-                                    .await;
-                                tv_channel_access = Some(
-                                    gate_svc.build_exhausted_gate_response(&current_gate, Some(flow_id)),
-                                );
-                                break;
+                                return Err(TelegramTvSearchError::General(
+                                    "This title requires access before streams can be shown."
+                                        .to_string(),
+                                ));
                             }
 
                             let res = resolve_gate_with_delivery(
@@ -408,22 +394,13 @@ impl TelegramTvSearchService {
                             )
                             .await;
                             match res {
-                                GateResolution::GateBlocked(mut blocked) => {
-                                    let flow_id = gate_svc
-                                        .register_flow(
-                                            RetryActionKind::TvSearch {
-                                                query: clean_query.to_string(),
-                                                year: target_year,
-                                                media_type: target_media_type
-                                                    .map(ToString::to_string),
-                                            },
-                                            &account_scope,
-                                            expected_gen,
-                                        )
-                                        .await;
-                                    blocked.flow_id = Some(flow_id);
-                                    tv_channel_access = Some(blocked);
-                                    break;
+                                GateResolution::Blocked(ChannelJoinErrorKind::NotConnected) => {
+                                    return Err(TelegramTvSearchError::NotConnected);
+                                }
+                                GateResolution::Blocked(err_kind) => {
+                                    return Err(TelegramTvSearchError::General(
+                                        err_kind.friendly_message(),
+                                    ));
                                 }
                                 GateResolution::ReadyToRetry { .. } => {
                                     let retry_pre_max =
@@ -470,28 +447,13 @@ impl TelegramTvSearchService {
                                         if let Some(next_gate) = parsed.channel_requirement.clone() {
                                             current_gate = next_gate;
                                             if attempt >= MAX_GATE_RETRIES {
-                                                let flow_id = gate_svc
-                                                    .register_flow(
-                                                        RetryActionKind::TvSearch {
-                                                            query: clean_query.to_string(),
-                                                            year: target_year,
-                                                            media_type: target_media_type
-                                                                .map(ToString::to_string),
-                                                        },
-                                                        &account_scope,
-                                                        expected_gen,
-                                                    )
-                                                    .await;
-                                                tv_channel_access = Some(
-                                                    gate_svc.build_exhausted_gate_response(
-                                                        &current_gate,
-                                                        Some(flow_id),
-                                                    ),
-                                                );
+                                                return Err(TelegramTvSearchError::General(
+                                                    "This title requires access before streams can be shown."
+                                                        .to_string(),
+                                                ));
                                             }
                                             continue;
                                         }
-                                        tv_channel_access = None;
                                         break;
                                     }
                                 }
@@ -533,7 +495,6 @@ impl TelegramTvSearchService {
                     cursor_msg_id: msg.id as i64,
                     pagination: parsed.pagination,
                     channel_requirement: parsed.channel_requirement,
-                    channel_access: tv_channel_access,
                 })
             }
         }
@@ -581,7 +542,6 @@ impl TelegramTvSearchService {
                         cursor_msg_id: expected_step_msg_id,
                         pagination: None,
                         channel_requirement: None,
-                        channel_access: None,
                     })
                 } else if req.callback_data == "mock_s1" {
                     Ok(TvBotStepResponse {
@@ -600,7 +560,6 @@ impl TelegramTvSearchService {
                         cursor_msg_id: expected_step_msg_id,
                         pagination: None,
                         channel_requirement: None,
-                        channel_access: None,
                     })
                 } else {
                     let ep = SearchCandidate {
@@ -651,7 +610,6 @@ impl TelegramTvSearchService {
                         cursor_msg_id: 1001,
                         pagination: None,
                         channel_requirement: None,
-                        channel_access: None,
                     })
                 }
             }
@@ -740,12 +698,9 @@ impl TelegramTvSearchService {
                 if new_msgs.is_empty() {
                     if let Some(mut msg) = edited_msg {
                         let mut parsed = classify_step_message(&msg, &bot_username);
-                        let mut step_channel_access: Option<ChannelGateResponse> = None;
                         if let Some(gate) = parsed.channel_requirement.clone() {
                             let gate_svc = self.delivery_service.channel_gate();
-                            if let Ok((expected_gen, account_scope)) =
-                                gate_svc.sync_account_scope().await
-                            {
+                            if let Ok((expected_gen, _)) = gate_svc.sync_account_scope().await {
                                 match resolve_gate_with_delivery(
                                     &self.delivery_service,
                                     &gate,
@@ -753,20 +708,13 @@ impl TelegramTvSearchService {
                                 )
                                 .await
                                 {
-                                    GateResolution::GateBlocked(mut blocked) => {
-                                        let flow_id = gate_svc
-                                            .register_flow(
-                                                RetryActionKind::TvStep {
-                                                    tv_session_id: req.tv_session_id.clone(),
-                                                    step_message_id: expected_step_msg_id,
-                                                    callback_data: req.callback_data.clone(),
-                                                },
-                                                &account_scope,
-                                                expected_gen,
-                                            )
-                                            .await;
-                                        blocked.flow_id = Some(flow_id);
-                                        step_channel_access = Some(blocked);
+                                    GateResolution::Blocked(ChannelJoinErrorKind::NotConnected) => {
+                                        return Err(TelegramTvSearchError::NotConnected);
+                                    }
+                                    GateResolution::Blocked(err_kind) => {
+                                        return Err(TelegramTvSearchError::General(
+                                            err_kind.friendly_message(),
+                                        ));
                                     }
                                     GateResolution::ReadyToRetry { .. } => {
                                         if let Some(ref cb) = gate.retry_callback {
@@ -807,24 +755,11 @@ impl TelegramTvSearchService {
                                             msg = updated;
                                             parsed = classify_step_message(&msg, &bot_username);
                                         }
-                                        if let Some(ref still_gate) = parsed.channel_requirement {
-                                            let flow_id = gate_svc
-                                                .register_flow(
-                                                    RetryActionKind::TvStep {
-                                                        tv_session_id: req.tv_session_id.clone(),
-                                                        step_message_id: expected_step_msg_id,
-                                                        callback_data: req.callback_data.clone(),
-                                                    },
-                                                    &account_scope,
-                                                    expected_gen,
-                                                )
-                                                .await;
-                                            step_channel_access = Some(
-                                                gate_svc.build_exhausted_gate_response(
-                                                    still_gate,
-                                                    Some(flow_id),
-                                                ),
-                                            );
+                                        if parsed.channel_requirement.is_some() {
+                                            return Err(TelegramTvSearchError::General(
+                                                "This title requires access before streams can be shown."
+                                                    .to_string(),
+                                            ));
                                         }
                                     }
                                 }
@@ -849,7 +784,6 @@ impl TelegramTvSearchService {
                             cursor_msg_id: pre_max_id,
                             pagination: parsed.pagination,
                             channel_requirement: parsed.channel_requirement,
-                            channel_access: step_channel_access,
                         });
                     }
                 }
@@ -867,7 +801,7 @@ impl TelegramTvSearchService {
 
                 if let Some((gate_msg_id, gate)) = gate_req {
                     let gate_svc = self.delivery_service.channel_gate();
-                    let (expected_gen, account_scope) = gate_svc
+                    let (expected_gen, _) = gate_svc
                         .sync_account_scope()
                         .await
                         .map_err(|_| TelegramTvSearchError::NotConnected)?;
@@ -883,33 +817,10 @@ impl TelegramTvSearchService {
                             current_gate.retry_start_payload
                         );
                         if !handled_gates.insert(sig) {
-                            let flow_id = gate_svc
-                                .register_flow(
-                                    RetryActionKind::TvStep {
-                                        tv_session_id: req.tv_session_id.clone(),
-                                        step_message_id: expected_step_msg_id,
-                                        callback_data: req.callback_data.clone(),
-                                    },
-                                    &account_scope,
-                                    expected_gen,
-                                )
-                                .await;
-                            let resp = gate_svc
-                                .build_exhausted_gate_response(&current_gate, Some(flow_id));
-                            return Ok(TvBotStepResponse {
-                                tv_session_id: req.tv_session_id.clone(),
-                                step: TvStepKind::Episodes,
-                                step_message_id: expected_step_msg_id,
-                                prompt: resp.message.clone(),
-                                options: vec![],
-                                episodes: vec![],
-                                episodes_pending: false,
-                                episodes_partial: false,
-                                cursor_msg_id: pre_max_id,
-                                pagination: None,
-                                channel_requirement: Some(current_gate),
-                                channel_access: Some(resp),
-                            });
+                            return Err(TelegramTvSearchError::General(
+                                "This title requires access before streams can be shown."
+                                    .to_string(),
+                            ));
                         }
 
                         match resolve_gate_with_delivery(
@@ -919,33 +830,13 @@ impl TelegramTvSearchService {
                         )
                         .await
                         {
-                            GateResolution::GateBlocked(mut blocked) => {
-                                let flow_id = gate_svc
-                                    .register_flow(
-                                        RetryActionKind::TvStep {
-                                            tv_session_id: req.tv_session_id.clone(),
-                                            step_message_id: expected_step_msg_id,
-                                            callback_data: req.callback_data.clone(),
-                                        },
-                                        &account_scope,
-                                        expected_gen,
-                                    )
-                                    .await;
-                                blocked.flow_id = Some(flow_id);
-                                return Ok(TvBotStepResponse {
-                                    tv_session_id: req.tv_session_id.clone(),
-                                    step: TvStepKind::Episodes,
-                                    step_message_id: expected_step_msg_id,
-                                    prompt: blocked.message.clone(),
-                                    options: vec![],
-                                    episodes: vec![],
-                                    episodes_pending: false,
-                                    episodes_partial: false,
-                                    cursor_msg_id: pre_max_id,
-                                    pagination: None,
-                                    channel_requirement: Some(current_gate),
-                                    channel_access: Some(blocked),
-                                });
+                            GateResolution::Blocked(ChannelJoinErrorKind::NotConnected) => {
+                                return Err(TelegramTvSearchError::NotConnected);
+                            }
+                            GateResolution::Blocked(err_kind) => {
+                                return Err(TelegramTvSearchError::General(
+                                    err_kind.friendly_message(),
+                                ));
                             }
                             GateResolution::ReadyToRetry { .. } => {
                                 if let Some(ref retry_cb) = current_gate.retry_callback {
@@ -989,35 +880,10 @@ impl TelegramTvSearchService {
                                     current_gate = next_gate;
                                     current_gate_msg_id = next_id;
                                     if attempt >= MAX_GATE_RETRIES {
-                                        let flow_id = gate_svc
-                                            .register_flow(
-                                                RetryActionKind::TvStep {
-                                                    tv_session_id: req.tv_session_id.clone(),
-                                                    step_message_id: expected_step_msg_id,
-                                                    callback_data: req.callback_data.clone(),
-                                                },
-                                                &account_scope,
-                                                expected_gen,
-                                            )
-                                            .await;
-                                        let resp = gate_svc.build_exhausted_gate_response(
-                                            &current_gate,
-                                            Some(flow_id),
-                                        );
-                                        return Ok(TvBotStepResponse {
-                                            tv_session_id: req.tv_session_id.clone(),
-                                            step: TvStepKind::Episodes,
-                                            step_message_id: expected_step_msg_id,
-                                            prompt: resp.message.clone(),
-                                            options: vec![],
-                                            episodes: vec![],
-                                            episodes_pending: false,
-                                            episodes_partial: false,
-                                            cursor_msg_id: pre_max_id,
-                                            pagination: None,
-                                            channel_requirement: Some(current_gate),
-                                            channel_access: Some(resp),
-                                        });
+                                        return Err(TelegramTvSearchError::General(
+                                            "This title requires access before streams can be shown."
+                                                .to_string(),
+                                        ));
                                     }
                                     continue;
                                 }
@@ -1062,7 +928,6 @@ impl TelegramTvSearchService {
                             cursor_msg_id: menu_msg_id,
                             pagination: menu_step.pagination,
                             channel_requirement: menu_step.channel_requirement,
-                            channel_access: None,
                         });
                     }
                 }
@@ -1105,7 +970,6 @@ impl TelegramTvSearchService {
                     cursor_msg_id: max_seen_id.max(pre_max_id),
                     pagination,
                     channel_requirement: None,
-                    channel_access: None,
                 })
             }
         }
@@ -1144,7 +1008,6 @@ impl TelegramTvSearchService {
                 cursor_msg_id: cursor_id,
                 pagination: None,
                 channel_requirement: None,
-                channel_access: None,
             });
         }
 
@@ -1167,9 +1030,7 @@ impl TelegramTvSearchService {
         let (mut new_episodes, mut max_seen_id, mut pagination) =
             collect_episodes_from_messages(&msgs, cursor_id, &bot_username);
 
-        // If episode polling encountered an FSub gate with no episodes yet, resolve & retry boundedly.
-        let mut poll_channel_req: Option<ChannelRequirement> = None;
-        let mut poll_channel_access: Option<ChannelGateResponse> = None;
+        // If episode polling encountered an FSub gate with no episodes yet, resolve & retry internally.
         if new_episodes.is_empty() {
             if let Some((gate_msg_id, gate)) = msgs.iter().rev().find_map(|m| {
                 if m.out || (m.id as i64) <= cursor_id {
@@ -1179,23 +1040,15 @@ impl TelegramTvSearchService {
                     .map(|g| (m.id, g))
             }) {
                 let gate_svc = self.delivery_service.channel_gate();
-                if let Ok((expected_gen, account_scope)) = gate_svc.sync_account_scope().await {
+                if let Ok((expected_gen, _)) = gate_svc.sync_account_scope().await {
                     match resolve_gate_with_delivery(&self.delivery_service, &gate, expected_gen)
                         .await
                     {
-                        GateResolution::GateBlocked(mut blocked) => {
-                            let flow_id = gate_svc
-                                .register_flow(
-                                    RetryActionKind::TvEpisodes {
-                                        tv_session_id: tv_session_id.to_string(),
-                                    },
-                                    &account_scope,
-                                    expected_gen,
-                                )
-                                .await;
-                            blocked.flow_id = Some(flow_id);
-                            poll_channel_req = Some(gate);
-                            poll_channel_access = Some(blocked);
+                        GateResolution::Blocked(ChannelJoinErrorKind::NotConnected) => {
+                            return Err(TelegramTvSearchError::NotConnected);
+                        }
+                        GateResolution::Blocked(err_kind) => {
+                            return Err(TelegramTvSearchError::General(err_kind.friendly_message()));
                         }
                         GateResolution::ReadyToRetry { .. } => {
                             if let Some(ref cb) = gate.retry_callback {
@@ -1216,32 +1069,21 @@ impl TelegramTvSearchService {
                                 pagination = pag2;
                             }
                             if new_episodes.is_empty() {
-                                if let Some(still_gate) = msgs.iter().rev().find_map(|m| {
-                                    if m.out || (m.id as i64) <= cursor_id {
-                                        return None;
-                                    }
-                                    detect_channel_requirement(
-                                        &m.text,
-                                        &m.buttons,
-                                        Some(&bot_username),
-                                    )
-                                }) {
-                                    let flow_id = gate_svc
-                                        .register_flow(
-                                            RetryActionKind::TvEpisodes {
-                                                tv_session_id: tv_session_id.to_string(),
-                                            },
-                                            &account_scope,
-                                            expected_gen,
+                                let still_gated = msgs.iter().rev().any(|m| {
+                                    !m.out
+                                        && (m.id as i64) > cursor_id
+                                        && detect_channel_requirement(
+                                            &m.text,
+                                            &m.buttons,
+                                            Some(&bot_username),
                                         )
-                                        .await;
-                                    poll_channel_access = Some(
-                                        gate_svc.build_exhausted_gate_response(
-                                            &still_gate,
-                                            Some(flow_id),
-                                        ),
-                                    );
-                                    poll_channel_req = Some(still_gate);
+                                        .is_some()
+                                });
+                                if still_gated {
+                                    return Err(TelegramTvSearchError::General(
+                                        "This title requires access before streams can be shown."
+                                            .to_string(),
+                                    ));
                                 }
                             }
                         }
@@ -1281,11 +1123,7 @@ impl TelegramTvSearchService {
         let settled = effective_last
             .is_some_and(|t| now.saturating_duration_since(t) >= EPISODE_QUIET_WINDOW);
 
-        let episodes_pending = if poll_channel_access.is_some() {
-            false
-        } else {
-            !(timed_out || settled)
-        };
+        let episodes_pending = !(timed_out || settled);
         let episodes_partial = timed_out && !s.saved_episodes.is_empty();
         if !episodes_pending {
             s.collecting_episodes = false;
@@ -1298,8 +1136,7 @@ impl TelegramTvSearchService {
             episodes_partial,
             cursor_msg_id: s.episode_cursor_id,
             pagination: s.pagination.clone(),
-            channel_requirement: poll_channel_req,
-            channel_access: poll_channel_access,
+            channel_requirement: None,
         })
     }
 }

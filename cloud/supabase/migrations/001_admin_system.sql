@@ -79,7 +79,7 @@ create table if not exists public.app_settings (
 insert into public.app_settings (key, value, is_public)
 values
   ('maintenance_mode', '{"enabled": false, "message": "", "eta": ""}'::jsonb, true),
-  ('desktop_config', '{"min_supported_version": "1.0.0", "latest_version": "1.2.0", "donations_enabled": true, "suggestions_enabled": true}'::jsonb, true)
+  ('desktop_config', '{"min_supported_version": "1.0.0", "latest_version": "1.2.1", "donations_enabled": true, "suggestions_enabled": true}'::jsonb, true)
 on conflict (key) do nothing;
 
 -- 6. Immutable admin audit logs

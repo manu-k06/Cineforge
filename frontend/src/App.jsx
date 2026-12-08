@@ -19,7 +19,6 @@ import Details from './stremio-ui/Details/Details'
 import WatchPage from './components/WatchPage'
 import AuthModal from './components/AuthModal'
 import TelegramGateModal from './components/TelegramGateModal'
-import ChannelGateModal from './components/ChannelGateModal'
 import AccountCenterModal from './components/AccountCenterModal'
 import ContinueWatchingRail from './components/ContinueWatchingRail'
 import MovieCard from './components/MovieCard'
@@ -34,7 +33,6 @@ import {
   advanceTvStep,
   pollTvEpisodes,
   deliverTvEpisode,
-  retryChannelGate,
   searchCatalogTitles,
   getTitleDetailsMetadata,
   selectCandidate,
@@ -287,9 +285,6 @@ export default function App() {
   const [candidateInDelivery, setCandidateInDelivery] = useState(null)
   const [activeCandidate, setActiveCandidate] = useState(null)
   const [deliveryError, setDeliveryError] = useState(null)
-  const [channelGate, setChannelGate] = useState(null)
-  const [isRetryingChannelGate, setIsRetryingChannelGate] = useState(false)
-  const [channelGateRetryError, setChannelGateRetryError] = useState(null)
   const [activeDelivery, setActiveDelivery] = useState(null)
 
   const searchBarRef = useRef(null)
@@ -507,30 +502,8 @@ export default function App() {
 
     try {
       const data = await searchMovies(query, pageNum, useAi)
-      if (data.channel_access || data.channel_requirement) {
-        const gateObj = data.channel_access || {
-          status: 'channel_access_required',
-          channels: data.channel_requirement?.channel_username
-            ? [
-                {
-                  title: `@${data.channel_requirement.channel_username}`,
-                  username: `@${data.channel_requirement.channel_username}`,
-                  telegram_url: `https://t.me/${data.channel_requirement.channel_username}`,
-                  state: 'channel_access_required',
-                  approval_required: false,
-                },
-              ]
-            : [],
-          retry_available: true,
-          approval_required: false,
-          message: 'Join the required Telegram channel to continue.',
-        }
-        setChannelGateRetryError(null)
-        setChannelGate({
-          stage: 'movie_search',
-          gate: gateObj,
-          retryAction: () => handleSearch(query, pageNum, useAi, titleMatch),
-        })
+      if (data.channel_requirement && (!data.candidates || data.candidates.length === 0)) {
+        setSearchError('This title requires access before streams can be shown.')
       }
       const candidates = data.candidates || []
       setRawCandidates(candidates)
@@ -640,21 +613,6 @@ export default function App() {
               }
             : prev
         )
-        if (res?.channel_access || (res?.channel_requirement && (!res?.episodes || res.episodes.length === 0))) {
-          setChannelGateRetryError(null)
-          setChannelGate({
-            stage: 'tv_episodes',
-            gate: res.channel_access || {
-              status: 'channel_access_required',
-              channels: [],
-              retry_available: true,
-              approval_required: false,
-              message: 'Join the required Telegram channel to continue.',
-            },
-            retryAction: () => runTvEpisodePolling(tvSessionId, seq),
-          })
-          break
-        }
         if (!res?.episodes_pending) break
       } catch {
         break
@@ -675,24 +633,9 @@ export default function App() {
       )
       if (seq !== detailsRequestSeqRef.current) return
       setTvStepState(res)
-      if (
-        res?.channel_access ||
-        (res?.channel_requirement && (!res?.episodes || res.episodes.length === 0))
-      ) {
+      if (res?.channel_requirement && (!res?.episodes || res.episodes.length === 0)) {
         console.warn('[AvailableStreams] TV channel access required', {
           title: detailsTitle?.title,
-        })
-        setChannelGateRetryError(null)
-        setChannelGate({
-          stage: 'tv_step',
-          gate: res.channel_access || {
-            status: 'channel_access_required',
-            channels: [],
-            retry_available: true,
-            approval_required: false,
-            message: 'Join the required Telegram channel to continue.',
-          },
-          retryAction: () => handleSelectTvOption(option),
         })
         setDetailsFilesError(
           sanitizeStreamsError('channel_requirement', detailsTitle?.title)
@@ -744,21 +687,7 @@ export default function App() {
         const tvData = await searchTvShow(titleObj.title, titleObj.year, titleObj.media_type)
         if (seq !== detailsRequestSeqRef.current) return
         setTvStepState(tvData)
-        if (tvData?.channel_access || tvData?.channel_requirement) {
-          setChannelGateRetryError(null)
-          setChannelGate({
-            stage: 'tv_search',
-            gate: tvData.channel_access || {
-              status: 'channel_access_required',
-              channels: [],
-              retry_available: true,
-              approval_required: false,
-              message: 'Join the required Telegram channel to continue.',
-            },
-            retryAction: () => loadDetailsFiles(titleObj, seq),
-          })
-          setDetailsFiles([])
-        } else if (tvData?.step === 'episodes') {
+        if (tvData?.step === 'episodes') {
           setDetailsFiles(Array.isArray(tvData.episodes) ? tvData.episodes : [])
           if (tvData.episodes_pending) {
             runTvEpisodePolling(tvData.tv_session_id, seq)
@@ -800,21 +729,9 @@ export default function App() {
       } else if (data?.error) {
         console.warn('[AvailableStreams] search error:', data.error)
         setDetailsFilesError(sanitizeStreamsError(data.error, titleObj.title))
-      } else if (filtered.length === 0 && (data?.channel_access || data?.channel_requirement)) {
+      } else if (filtered.length === 0 && data?.channel_requirement) {
         console.warn('[AvailableStreams] movie channel access required', {
           title: titleObj.title,
-        })
-        setChannelGateRetryError(null)
-        setChannelGate({
-          stage: 'movie_search',
-          gate: data.channel_access || {
-            status: 'channel_access_required',
-            channels: [],
-            retry_available: true,
-            approval_required: false,
-            message: 'Join the required Telegram channel to continue.',
-          },
-          retryAction: () => loadDetailsFiles(titleObj, seq),
         })
         setDetailsFilesError(
           sanitizeStreamsError('channel_requirement', titleObj.title)
@@ -835,9 +752,6 @@ export default function App() {
   const openTitleDetails = (titleObj, origin = 'browse') => {
     if (!titleObj?.title) return
     const seq = ++detailsRequestSeqRef.current
-    setChannelGate(null)
-    setChannelGateRetryError(null)
-    setIsRetryingChannelGate(false)
     setDetailsOriginView(origin)
     setDetailsTitle(titleObj)
     setDetailsMetadata(null)
@@ -1092,24 +1006,7 @@ export default function App() {
       if (seq !== deliverySeqRef.current) return
       setIsPreparingStream(false)
       setActiveDelivery(null)
-      if (err?.channelAccess || err?.channel_requirement) {
-        setChannelGateRetryError(null)
-        setChannelGate({
-          stage: 'delivery',
-          gate: err.channelAccess || {
-            status: 'channel_access_required',
-            channels: [],
-            retry_available: true,
-            approval_required: false,
-            message: 'Join the required Telegram channel to continue.',
-          },
-          candidate,
-          group,
-          retryAction: () => startDelivery(candidate, group),
-        })
-      } else {
-        setDeliveryError('Stream generation failed. Please choose another file.')
-      }
+      setDeliveryError('Stream generation failed. Please choose another file.')
       setCurrentView(detailsTitle ? 'details' : 'browse')
     }
   }
@@ -1148,9 +1045,6 @@ export default function App() {
     setSelectedGroup(null)
     setCandidateInDelivery(null)
     setDeliveryError(null)
-    setChannelGate(null)
-    setChannelGateRetryError(null)
-    setIsRetryingChannelGate(false)
     setInitialProgressSeconds(0)
     setIsResolvingStream(false)
     setResolvingError(null)
@@ -1381,12 +1275,6 @@ export default function App() {
             filesError={detailsFilesError}
             filesWarning={detailsFilesWarning}
             deliveryError={deliveryError}
-            hasChannelGate={Boolean(channelGate)}
-            onOpenChannelGate={() => {
-              if (!channelGate) {
-                loadDetailsFiles(detailsTitle, detailsRequestSeqRef.current)
-              }
-            }}
             tvStep={tvStepState}
             onSelectTvOption={handleSelectTvOption}
             onPollMoreEpisodes={() =>
@@ -1742,93 +1630,6 @@ export default function App() {
         onClose={() => {
           pendingPlaybackRef.current = null
           setIsTelegramGateOpen(false)
-        }}
-      />
-
-      {/* Channel Access / Force-Subscription Gate Modal */}
-      <ChannelGateModal
-        gate={channelGate?.gate || null}
-        isRetrying={isRetryingChannelGate}
-        retryError={channelGateRetryError}
-        onCancel={() => {
-          if (isRetryingChannelGate) return
-          setChannelGate(null)
-          setChannelGateRetryError(null)
-        }}
-        onRetry={async () => {
-          if (!channelGate || isRetryingChannelGate) return
-          const snapshot = channelGate
-          const detailsSeq = detailsRequestSeqRef.current
-          setIsRetryingChannelGate(true)
-          setChannelGateRetryError(null)
-          try {
-            if (snapshot.gate?.flow_id) {
-              const resp = await retryChannelGate(snapshot.gate.flow_id)
-              if (detailsSeq !== detailsRequestSeqRef.current && snapshot.stage !== 'movie_search' && snapshot.stage !== 'delivery') {
-                return
-              }
-              if (resp?.channel_access) {
-                setChannelGate((prev) =>
-                  prev ? { ...prev, gate: resp.channel_access } : prev
-                )
-                return
-              }
-              setChannelGate(null)
-              const payload = resp?.result
-              if (resp?.stage === 'movie_search' && payload) {
-                if (detailsTitle && currentView === 'details') {
-                  const filtered = filterMatchingCandidates(payload.candidates || [], detailsTitle)
-                  setDetailsFiles(filtered)
-                  setDetailsFilesError(filtered.length === 0 ? 'No matching streams found.' : null)
-                } else {
-                  setRawCandidates(payload.candidates || [])
-                  setSearchError(null)
-                }
-              } else if ((resp?.stage === 'tv_search' || resp?.stage === 'tv_step') && payload) {
-                setTvStepState(payload)
-                setDetailsFilesError(null)
-                if (payload.step === 'episodes') {
-                  setDetailsFiles(Array.isArray(payload.episodes) ? payload.episodes : [])
-                  if (payload.episodes_pending) {
-                    runTvEpisodePolling(payload.tv_session_id, detailsSeq)
-                  }
-                }
-              } else if (resp?.stage === 'tv_episodes' && payload) {
-                if (Array.isArray(payload.episodes) && payload.episodes.length > 0) {
-                  setDetailsFiles(payload.episodes)
-                }
-                setDetailsFilesError(null)
-                if (payload.episodes_pending) {
-                  runTvEpisodePolling(payload.tv_session_id, detailsSeq)
-                }
-              } else if (
-                (resp?.stage === 'deliver_candidate' || resp?.stage === 'deliver_tv_episode') &&
-                payload
-              ) {
-                setDeliveryError(null)
-                setActiveCandidate(snapshot.candidate || activeCandidate)
-                setActiveDelivery(payload)
-                setIsPreparingStream(false)
-                setCurrentView('watch')
-                window.scrollTo({ top: 0, behavior: 'smooth' })
-              }
-            } else if (typeof snapshot.retryAction === 'function') {
-              setChannelGate(null)
-              await snapshot.retryAction()
-            }
-          } catch (err) {
-            if (err?.channelAccess) {
-              setChannelGate((prev) =>
-                prev ? { ...prev, gate: err.channelAccess } : prev
-              )
-            } else {
-              setChannelGateRetryError(
-                err?.message || 'Could not verify channel access yet. Please try again.'
-              )
-            }
-          } finally {
-            setIsRetryingChannelGate(false)
-          }
         }}
       />
 

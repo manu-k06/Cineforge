@@ -159,8 +159,6 @@ export default function Details({
   filesError = null,
   filesWarning = null,
   deliveryError = null,
-  hasChannelGate = false,
-  onOpenChannelGate,
   tvStep = null,
   onSelectTvOption,
   onPollMoreEpisodes,
@@ -453,28 +451,12 @@ export default function Details({
             {!isLoadingFiles && filesError && filesError !== 'connect_telegram' && (
               <div className={styles['empty-streams']}>
                 <AlertTriangle size={24} className="text-ember" />
-                <span>
-                  {hasChannelGate
-                    ? 'Telegram channel access is required to continue.'
-                    : sanitizeStreamsError(filesError, title)}
-                </span>
-                {hasChannelGate && onOpenChannelGate ? (
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    style={{ backgroundColor: '#9f3038', borderColor: 'rgba(159, 48, 56, 0.52)' }}
-                    onClick={onOpenChannelGate}
-                  >
+                <span>{sanitizeStreamsError(filesError, title)}</span>
+                {onRetryFiles && (
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={onRetryFiles}>
                     <RefreshCw size={14} />
-                    <span>Open Channel Access</span>
+                    <span>Retry</span>
                   </button>
-                ) : (
-                  onRetryFiles && (
-                    <button type="button" className="btn btn-secondary btn-sm" onClick={onRetryFiles}>
-                      <RefreshCw size={14} />
-                      <span>Retry</span>
-                    </button>
-                  )
                 )}
               </div>
             )}

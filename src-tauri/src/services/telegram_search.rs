@@ -5,13 +5,12 @@ use std::time::Duration;
 use thiserror::Error;
 
 use crate::models::search::{
-    ChannelAccessStatus, ChannelGateResponse, ChannelRequirement, SearchPaginationInfo,
-    SearchResponse, SearchSuggestionItem, SearchSuggestionsResponse, SelectedResultRequest,
-    SelectedResultResponse,
+    ChannelRequirement, SearchPaginationInfo, SearchResponse, SearchSuggestionItem,
+    SearchSuggestionsResponse, SelectedResultRequest, SelectedResultResponse,
 };
 use crate::services::channel_gate::{
-    build_safe_channels_from_req, ChannelJoinErrorKind, ChannelJoiner, GateBoxFuture,
-    GateResolution, JoinChannelOutcome, RetryActionKind, MAX_GATE_RETRIES,
+    ChannelJoinErrorKind, ChannelJoiner, GateBoxFuture, GateResolution, JoinChannelOutcome,
+    MAX_GATE_RETRIES,
 };
 use crate::services::telegram_auth::{TelegramAuthService, TelegramBackendKind};
 use crate::services::telegram_delivery::TelegramDeliveryService;
@@ -117,7 +116,6 @@ impl TelegramSearchService {
                 title_groups: HashMap::new(),
                 pagination: Some(SearchPaginationInfo::default()),
                 channel_requirement: None,
-                channel_access: None,
                 metadata_enrichment: HashMap::new(),
                 is_cached: false,
                 error: None,
@@ -310,7 +308,6 @@ impl TelegramSearchService {
                     source_message_id: Some(100),
                 }),
                 channel_requirement: None,
-                channel_access: None,
                 metadata_enrichment: HashMap::new(),
                 is_cached: false,
                 error: None,
@@ -327,26 +324,12 @@ impl TelegramSearchService {
                 retry_callback: None,
                 retry_start_payload: None,
             };
-            let gate_resp = ChannelGateResponse {
-                status: ChannelAccessStatus::ChannelAccessRequired,
-                channels: build_safe_channels_from_req(
-                    &req,
-                    ChannelAccessStatus::ChannelAccessRequired,
-                    false,
-                ),
-                retry_available: true,
-                approval_required: false,
-                message: "Join the required Telegram channel to continue.".to_string(),
-                flow_id: None,
-                retry_after_seconds: None,
-            };
             return Ok(SearchResponse {
                 query: query.to_string(),
                 candidates: Vec::new(),
                 title_groups: HashMap::new(),
                 pagination: None,
                 channel_requirement: Some(req),
-                channel_access: Some(gate_resp),
                 metadata_enrichment: HashMap::new(),
                 is_cached: false,
                 error: None,
@@ -441,7 +424,6 @@ impl TelegramSearchService {
             title_groups,
             pagination: Some(pagination),
             channel_requirement: channel_req,
-            channel_access: None,
             metadata_enrichment: HashMap::new(),
             is_cached: false,
             error: None,
@@ -489,34 +471,9 @@ impl TelegramSearchService {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64 ^ my_seq)
             .unwrap_or(my_seq);
+        let _ = max_pages;
 
-        let mut combined = combine_bot_search_results(query, bot_results, shuffle_seed)?;
-        if combined.candidates.is_empty() {
-            if let (Some(delivery), Some(ref mut gate_resp)) =
-                (delivery_service, combined.channel_access.as_mut())
-            {
-                if gate_resp.flow_id.is_none() {
-                    if let Ok((expected_gen, scope)) =
-                        delivery.channel_gate().sync_account_scope().await
-                    {
-                        let flow_id = delivery
-                            .channel_gate()
-                            .register_flow(
-                                RetryActionKind::MovieSearch {
-                                    query: query.to_string(),
-                                    page,
-                                    max_pages,
-                                },
-                                &scope,
-                                expected_gen,
-                            )
-                            .await;
-                        gate_resp.flow_id = Some(flow_id);
-                    }
-                }
-            }
-        }
-        Ok(combined)
+        combine_bot_search_results(query, bot_results, shuffle_seed)
     }
 
     async fn mtproto_search_single_bot(
@@ -735,9 +692,7 @@ impl TelegramSearchService {
             }
         };
 
-        let mut channel_access: Option<ChannelGateResponse> = None;
-
-        // 4. Centralized FSub auto-join & bounded retry if search returned a channel gate
+        // 4. Internal FSub auto-join & bounded retry if search returned a channel gate
         if outcome.candidates.is_empty() {
             if let (Some(gate), Some(delivery)) = (outcome.channel_requirement.clone(), delivery_service) {
                 let gate_svc = delivery.channel_gate();
@@ -772,7 +727,7 @@ impl TelegramSearchService {
                     let mut current_gate = gate;
                     let mut current_msg_id = outcome.message_id;
 
-                    for attempt in 1..=MAX_GATE_RETRIES {
+                    for _attempt in 1..=MAX_GATE_RETRIES {
                         let gate_sig = format!(
                             "{:?}|{:?}|{:?}",
                             current_gate.all_channel_urls(),
@@ -780,8 +735,6 @@ impl TelegramSearchService {
                             current_gate.retry_start_payload
                         );
                         if !handled_gates.insert(gate_sig) {
-                            channel_access =
-                                Some(gate_svc.build_exhausted_gate_response(&current_gate, None));
                             break;
                         }
 
@@ -790,8 +743,13 @@ impl TelegramSearchService {
                             .resolve_gate_targets(&current_gate, &mut joiner, expected_gen)
                             .await
                         {
-                            GateResolution::GateBlocked(blocked) => {
-                                channel_access = Some(blocked);
+                            GateResolution::Blocked(ChannelJoinErrorKind::NotConnected) => {
+                                return Err(TelegramSearchError::NotConnected);
+                            }
+                            GateResolution::Blocked(ChannelJoinErrorKind::RateLimited(secs)) => {
+                                return Err(TelegramSearchError::RateLimited(secs));
+                            }
+                            GateResolution::Blocked(_) => {
                                 break;
                             }
                             GateResolution::ReadyToRetry { .. } => {}
@@ -928,23 +886,14 @@ impl TelegramSearchService {
                             let has_cands = !next_o.candidates.is_empty();
                             outcome = next_o;
                             if has_cands {
-                                channel_access = None;
                                 break;
                             }
                             if let Some(next_gate) = outcome.channel_requirement.clone() {
                                 current_gate = next_gate;
                                 current_msg_id = outcome.message_id;
-                                if attempt >= MAX_GATE_RETRIES {
-                                    channel_access = Some(
-                                        gate_svc.build_exhausted_gate_response(&current_gate, None),
-                                    );
-                                }
                             } else {
                                 break;
                             }
-                        } else if attempt >= MAX_GATE_RETRIES {
-                            channel_access =
-                                Some(gate_svc.build_exhausted_gate_response(&current_gate, None));
                         }
                     }
                 }
@@ -957,7 +906,6 @@ impl TelegramSearchService {
             title_groups: outcome.title_groups,
             pagination: Some(outcome.pagination),
             channel_requirement: outcome.channel_requirement,
-            channel_access,
             metadata_enrichment: HashMap::new(),
             is_cached: false,
             error: None,
@@ -1028,7 +976,6 @@ pub(crate) fn combine_bot_search_results(
     let mut first_error: Option<TelegramSearchError> = None;
     let mut partial_failures: Vec<String> = Vec::new();
     let mut fallback_channel_req: Option<ChannelRequirement> = None;
-    let mut fallback_channel_access: Option<ChannelGateResponse> = None;
     let mut pagination: Option<SearchPaginationInfo> = None;
 
     for (bot_name, res) in bot_results {
@@ -1040,9 +987,6 @@ pub(crate) fn combine_bot_search_results(
                 }
                 if fallback_channel_req.is_none() && resp.channel_requirement.is_some() {
                     fallback_channel_req = resp.channel_requirement;
-                }
-                if fallback_channel_access.is_none() && resp.channel_access.is_some() {
-                    fallback_channel_access = resp.channel_access;
                 }
                 all_candidates.extend(resp.candidates);
             }
@@ -1071,10 +1015,10 @@ pub(crate) fn combine_bot_search_results(
             .push(c.clone());
     }
 
-    let (channel_requirement, channel_access) = if combined.is_empty() {
-        (fallback_channel_req, fallback_channel_access)
+    let channel_requirement = if combined.is_empty() {
+        fallback_channel_req
     } else {
-        (None, None)
+        None
     };
 
     let partial_error = if !partial_failures.is_empty() {
@@ -1092,7 +1036,6 @@ pub(crate) fn combine_bot_search_results(
         title_groups,
         pagination: pagination.or_else(|| Some(SearchPaginationInfo::default())),
         channel_requirement,
-        channel_access,
         metadata_enrichment: HashMap::new(),
         is_cached: false,
         error: partial_error,

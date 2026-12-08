@@ -4,13 +4,13 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 
 use crate::models::delivery::{CandidateDeliveryRequest, CandidateDeliveryResponse};
-use crate::models::search::{ChannelGateResponse, ChannelRequirement};
+use crate::models::search::ChannelRequirement;
 use crate::models::telegram::TelegramUserInfo;
 use crate::services::bot_provisioning::BotProvisioningService;
 pub use crate::services::channel_gate::JoinChannelOutcome;
 use crate::services::channel_gate::{
     classify_join_error, ChannelGateService, ChannelJoinErrorKind, ChannelJoiner, GateBoxFuture,
-    GateResolution, RetryActionKind, MAX_GATE_RETRIES,
+    GateResolution, MAX_GATE_RETRIES,
 };
 use crate::services::telegram_auth::{TelegramAuthService, TelegramBackendKind};
 use crate::services::telegram_search_parser::{
@@ -34,8 +34,6 @@ pub enum TelegramDeliveryError {
     NotConnected,
     #[error("Channel membership required: {0}")]
     ChannelRequirement(ChannelRequirement),
-    #[error("{}", .0.message)]
-    ChannelAccess(ChannelGateResponse),
     #[error("Delivery timed out waiting for media from bot @{0} after {1}s")]
     Timeout(String, u64),
     #[error("Rate limited by Telegram. Please wait {0}s.")]
@@ -284,7 +282,6 @@ async fn resolve_and_capture_media_with_gate<S: BotDeliverySession>(
     let mut step_timeout = Duration::from_secs(INITIAL_MEDIA_WAIT_SECS);
     let mut gate_attempts: usize = 0;
     let mut handled_gates: HashSet<(i32, String)> = HashSet::new();
-    let mut last_gate: Option<ChannelRequirement> = None;
     let mut watched_callback_gate_id: Option<i32> = None;
     let mut last_callback_alert: Option<String> = None;
     let mut poll_iterations: usize = 0;
@@ -362,36 +359,41 @@ async fn resolve_and_capture_media_with_gate<S: BotDeliverySession>(
 
                 if gate_attempts >= MAX_GATE_RETRIES {
                     let _ = last_callback_alert;
-                    return Err(TelegramDeliveryError::ChannelAccess(
-                        channel_gate.build_exhausted_gate_response(&gate, None),
+                    return Err(TelegramDeliveryError::General(
+                        "Stream isn't available right now.".to_string(),
                     ));
                 }
 
                 gate_attempts += 1;
                 handled_gates.insert((newest_msg.id, gate_sig));
-                last_gate = Some(gate.clone());
 
                 let target_urls = gate.all_channel_urls();
                 if target_urls.is_empty() {
-                    return Err(TelegramDeliveryError::ChannelAccess(
-                        channel_gate.build_exhausted_gate_response(&gate, None),
+                    return Err(TelegramDeliveryError::General(
+                        "Stream isn't available right now.".to_string(),
                     ));
                 }
 
                 log::info!(
-                    "Detected FSub gate (attempt {gate_attempts}/{MAX_GATE_RETRIES}); resolving {} channel(s)",
+                    "Detected FSub gate (attempt {gate_attempts}/{MAX_GATE_RETRIES}); resolving {} channel(s) internally",
                     target_urls.len()
                 );
 
-                // Resolve all deduplicated Telegram channel links through the centralized gate engine
+                // Resolve all deduplicated Telegram channel links through the internal gate engine
                 let mut adapter = SessionJoinerAdapter { session };
                 match channel_gate
                     .resolve_gate_targets(&gate, &mut adapter, expected_generation)
                     .await
                 {
                     GateResolution::ReadyToRetry { .. } => {}
-                    GateResolution::GateBlocked(gate_resp) => {
-                        return Err(TelegramDeliveryError::ChannelAccess(gate_resp));
+                    GateResolution::Blocked(ChannelJoinErrorKind::NotConnected) => {
+                        return Err(TelegramDeliveryError::NotConnected);
+                    }
+                    GateResolution::Blocked(ChannelJoinErrorKind::RateLimited(secs)) => {
+                        return Err(TelegramDeliveryError::RateLimited(secs));
+                    }
+                    GateResolution::Blocked(err_kind) => {
+                        return Err(TelegramDeliveryError::General(err_kind.friendly_message()));
                     }
                 }
 
@@ -475,15 +477,9 @@ async fn resolve_and_capture_media_with_gate<S: BotDeliverySession>(
 
     if gate_attempts > 0 {
         let _ = last_callback_alert;
-        if let Some(ref gate) = last_gate {
-            Err(TelegramDeliveryError::ChannelAccess(
-                channel_gate.build_exhausted_gate_response(gate, None),
-            ))
-        } else {
-            Err(TelegramDeliveryError::General(
-                "Stream isn't available right now.".to_string(),
-            ))
-        }
+        Err(TelegramDeliveryError::General(
+            "Stream isn't available right now.".to_string(),
+        ))
     } else {
         Err(TelegramDeliveryError::Timeout(
             bot_username.to_string(),
@@ -930,9 +926,9 @@ impl TelegramDeliveryService {
 
             match self.join_channel_structured(target_url).await? {
                 JoinChannelOutcome::RequestSent => {
-                    return Err(TelegramDeliveryError::General(format!(
-                        "Join request sent for '{target_url}'. Admin approval is required before media can be delivered."
-                    )));
+                    return Err(TelegramDeliveryError::General(
+                        "Stream isn't available right now.".to_string(),
+                    ));
                 }
                 JoinChannelOutcome::JoinedPublic(_)
                 | JoinChannelOutcome::JoinedPrivate(_)
@@ -1198,32 +1194,14 @@ impl TelegramDeliveryService {
             bot_username: bot_username.clone(),
         };
 
-        let captured = match resolve_and_capture_media_with_gate(
+        let captured = resolve_and_capture_media_with_gate(
             &mut session,
             request,
             &bot_username,
             &self.channel_gate,
             expected_gen,
         )
-        .await
-        {
-            Ok(c) => c,
-            Err(TelegramDeliveryError::ChannelAccess(mut gate_resp)) => {
-                let flow_id = self
-                    .channel_gate
-                    .register_flow(
-                        RetryActionKind::DeliverCandidate {
-                            request: request.clone(),
-                        },
-                        &account_scope,
-                        expected_gen,
-                    )
-                    .await;
-                gate_resp.flow_id = Some(flow_id);
-                return Err(TelegramDeliveryError::ChannelAccess(gate_resp));
-            }
-            Err(e) => return Err(e),
-        };
+        .await?;
         let doc_msg_id = captured.msg_id;
         let file_name = captured.file_name;
         let mime_type = captured.mime_type;

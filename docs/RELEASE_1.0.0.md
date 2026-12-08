@@ -1,4 +1,4 @@
-# Cineforge 1.2.0 Release Notes & Build Preparation
+# Cineforge 1.2.1 Release Notes & Build Preparation
 
 ## Canonical Database Migrations
 
@@ -34,7 +34,7 @@ npm run build --prefix frontend
 npm --prefix cloud/worker run typecheck
 npm --prefix cloud/admin-web run build
 
-# Desktop 1.2.0 release installers
+# Desktop 1.2.1 release installers
 npm run tauri:build
 ```
 

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
 import {
   TELEGRAM_RECONNECTED_NOTICE,
   createCleanWatchResetState,
@@ -81,3 +82,28 @@ assert.equal(shouldHideWatchCursor({ ...basePlayingState, hasFocusedControl: tru
 assert.equal(shouldHideWatchCursor({ ...basePlayingState, isHoveringControls: true }), false)
 
 console.log('PASS: Fix 2 cinema cursor visibility tests passed!')
+
+// --- Testing Internal-Only Channel Gate (No Frontend Modal or Controls) ---
+console.log('--- Testing Internal-Only Channel Gate (No Frontend Modal) ---')
+for (const file of ['src/App.jsx', 'src/stremio-ui/Details/Details.jsx', 'src/services/api.js']) {
+  const src = fs.readFileSync(new URL(file, import.meta.url), 'utf8')
+  for (const forbidden of [
+    'ChannelGateModal',
+    'channelGate',
+    'approval_required',
+    'Open Channel Access',
+    'Open Telegram',
+    'Join request sent. Waiting for approval.',
+    'flow_id',
+  ]) {
+    assert(
+      !src.includes(forbidden),
+      `${file} must not contain manual channel-gate UI or token: ${forbidden}`
+    )
+  }
+}
+assert(
+  !fs.existsSync(new URL('src/components/ChannelGateModal.jsx', import.meta.url)),
+  'ChannelGateModal.jsx must not exist'
+)
+console.log('PASS: Frontend contains no ChannelGateModal or manual channel-access controls!')

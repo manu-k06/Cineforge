@@ -253,10 +253,7 @@ export async function deliverTvEpisode(tvSessionId, candidateId) {
     return await response.json()
   }
   const errJson = await response.json().catch(() => ({}))
-  const error = new Error(errJson.detail || errJson.message || `TV episode delivery failed (HTTP ${response.status})`)
-  error.status = response.status
-  error.channelAccess = errJson.channel_access || (errJson.status && errJson.channels ? errJson : null)
-  throw error
+  throw new Error(errJson.detail || errJson.message || `TV episode delivery failed (HTTP ${response.status})`)
 }
 
 export async function searchTmdbTitles(query, mediaType = 'all', page = 1) {
@@ -341,28 +338,6 @@ export async function getSearchSuggestions(query, limit = 6) {
   return []
 }
 
-export async function retryChannelGate(flowId) {
-  await resolveApiBase()
-  if (!API_BASE) {
-    throw new Error('Local Cineforge service is offline.')
-  }
-  const response = await fetch(`${API_BASE}/api/search/channel-gate/retry`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ flow_id: flowId }),
-  })
-  if (response.ok) {
-    return await response.json()
-  }
-  const errJson = await response.json().catch(() => ({}))
-  const error = new Error(errJson.detail || errJson.message || `Retry failed (HTTP ${response.status})`)
-  error.status = response.status
-  error.channelAccess = errJson.channel_access || (errJson.status && errJson.channels ? errJson : null)
-  throw error
-}
-
 export async function deliverCandidate(candidate) {
   await resolveApiBase()
   if (API_BASE) {
@@ -396,7 +371,6 @@ export async function deliverCandidate(candidate) {
         error.status = response.status
         error.code = errJson.code
         error.channel_requirement = errJson.channel_requirement
-        error.channelAccess = errJson.channel_access || (errJson.status && errJson.channels ? errJson : null)
         throw error
       }
     } catch (err) {
