@@ -190,17 +190,64 @@ export default function Details({
   const genres = Array.isArray(merged.genres) ? merged.genres : []
   const cast = Array.isArray(merged.cast) ? merged.cast.slice(0, 5) : []
   const directors = Array.isArray(merged.directors) ? merged.directors : []
-  const backdropUrl = merged.backdrop_url || merged.poster_url || null
+  const primaryBackdropUrl = merged.backdrop_url || merged.poster_url || null
+  const fallbackPosterUrl =
+    merged.backdrop_url && merged.poster_url && merged.backdrop_url !== merged.poster_url
+      ? merged.poster_url
+      : null
   const logoUrl = merged.logo_url || null
   const isTv = merged.media_type === 'tv'
   // A live TV step is authoritative: metadata can be incomplete or incorrectly
   // labelled, but the backend response still contains the actual menu options.
   const hasTvStepOptions = Array.isArray(tvStep?.options) && tvStep.options.length > 0
   const [logoFailed, setLogoFailed] = useState(false)
+  const [logoRetryCount, setLogoRetryCount] = useState(0)
+  const [usePosterFallback, setUsePosterFallback] = useState(false)
+  const [backdropFailed, setBackdropFailed] = useState(false)
+  const [backdropRetryCount, setBackdropRetryCount] = useState(0)
+  const backdropImgRef = useRef(null)
+
+  const activeBackdropUrl = usePosterFallback ? fallbackPosterUrl : primaryBackdropUrl
 
   useEffect(() => {
     setLogoFailed(false)
+    setLogoRetryCount(0)
   }, [logoUrl])
+
+  useEffect(() => {
+    setUsePosterFallback(false)
+    setBackdropFailed(false)
+    setBackdropRetryCount(0)
+  }, [primaryBackdropUrl, fallbackPosterUrl])
+
+  useEffect(() => {
+    const handleResumeArtwork = () => {
+      if (document.visibilityState === 'hidden') return
+      if (backdropFailed && backdropRetryCount === 0) {
+        setBackdropRetryCount(1)
+        setBackdropFailed(false)
+      } else if (
+        backdropImgRef.current &&
+        activeBackdropUrl &&
+        backdropImgRef.current.complete &&
+        backdropImgRef.current.naturalWidth === 0 &&
+        backdropRetryCount === 0
+      ) {
+        setBackdropRetryCount(1)
+      }
+      if (logoFailed && logoRetryCount === 0 && logoUrl) {
+        setLogoRetryCount(1)
+        setLogoFailed(false)
+      }
+    }
+
+    document.addEventListener('visibilitychange', handleResumeArtwork)
+    window.addEventListener('pageshow', handleResumeArtwork)
+    return () => {
+      document.removeEventListener('visibilitychange', handleResumeArtwork)
+      window.removeEventListener('pageshow', handleResumeArtwork)
+    }
+  }, [backdropFailed, backdropRetryCount, activeBackdropUrl, logoFailed, logoRetryCount, logoUrl])
 
   const { availableLangs, langCounts } = useMemo(() => {
     const counts = { all: files.length }
@@ -251,9 +298,22 @@ export default function Details({
 
   return (
     <div className={styles['details']}>
-      {backdropUrl && (
+      {activeBackdropUrl && !backdropFailed && (
         <div className={styles['background']}>
-          <img src={backdropUrl} alt="" className={styles['background-image']} />
+          <img
+            ref={backdropImgRef}
+            key={`${activeBackdropUrl}:${backdropRetryCount}`}
+            src={activeBackdropUrl}
+            alt=""
+            className={styles['background-image']}
+            onError={() => {
+              if (!usePosterFallback && fallbackPosterUrl) {
+                setUsePosterFallback(true)
+              } else {
+                setBackdropFailed(true)
+              }
+            }}
+          />
           <div className={styles['background-tint']} />
         </div>
       )}

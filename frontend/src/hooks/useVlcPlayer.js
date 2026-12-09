@@ -7,6 +7,10 @@ import {
   resolveVlcTimeUpdate,
   isShortcutBlockedTarget,
 } from '../utils/seekState'
+import {
+  PLAYBACK_INTENT_TIMEOUT_MS,
+  resolveVlcPlayingState,
+} from '../utils/playbackState'
 
 /**
  * Manages embedded LibVLC playback, native viewport bounds synchronization,
@@ -51,6 +55,30 @@ export function useVlcPlayer({
   const activeSeekTargetMsRef = useRef(null)
   const activeSeekTimeoutRef = useRef(null)
   const seekSeqRef = useRef(0)
+  const isPlayingRef = useRef(false)
+  const activePauseIntentRef = useRef(null)
+  const activePauseIntentTimeoutRef = useRef(null)
+  const pauseSeqRef = useRef(0)
+  const togglePlayRef = useRef(null)
+
+  const clearPauseIntent = useCallback(() => {
+    activePauseIntentRef.current = null
+    if (activePauseIntentTimeoutRef.current) {
+      clearTimeout(activePauseIntentTimeoutRef.current)
+      activePauseIntentTimeoutRef.current = null
+    }
+  }, [])
+
+  const markPauseIntent = useCallback((paused) => {
+    activePauseIntentRef.current = paused
+    if (activePauseIntentTimeoutRef.current) {
+      clearTimeout(activePauseIntentTimeoutRef.current)
+    }
+    activePauseIntentTimeoutRef.current = setTimeout(() => {
+      activePauseIntentTimeoutRef.current = null
+      activePauseIntentRef.current = null
+    }, PLAYBACK_INTENT_TIMEOUT_MS)
+  }, [])
 
   const clearPendingSeek = useCallback(() => {
     activeSeekTargetMsRef.current = null
@@ -67,7 +95,8 @@ export function useVlcPlayer({
     }
     pendingSeekMsRef.current = null
     clearPendingSeek()
-  }, [clearPendingSeek])
+    clearPauseIntent()
+  }, [clearPendingSeek, clearPauseIntent])
 
   const markPendingSeek = useCallback((targetMs) => {
     activeSeekTargetMsRef.current = targetMs
@@ -216,7 +245,17 @@ export function useVlcPlayer({
       await register('vlc://state', async (event) => {
         const p = event.payload || {}
         const st = p.state || 'idle'
-        setIsPlaying(st === 'playing')
+        const playDecision = resolveVlcPlayingState({
+          activeDesiredPaused: activePauseIntentRef.current,
+          reportedState: st,
+        })
+        if (playDecision.clearIntent) {
+          clearPauseIntent()
+        }
+        if (playDecision.acceptReportedPlaying) {
+          isPlayingRef.current = playDecision.isPlaying
+          setIsPlaying(playDecision.isPlaying)
+        }
         setIsBuffering(st === 'opening' || st === 'buffering')
         const timeDecision = resolveVlcTimeUpdate({
           activeTargetMs: activeSeekTargetMsRef.current,
@@ -276,10 +315,7 @@ export function useVlcPlayer({
       })
 
       await register('vlc://surface-click', () => {
-        invoke('vlc_toggle_play').catch((err) => {
-          console.warn('Failed to toggle playback from surface click:', err)
-        })
-        setControlsVisible(true)
+        togglePlayRef.current?.()
       })
 
       await register('vlc://surface-dblclick', () => {
@@ -442,14 +478,32 @@ export function useVlcPlayer({
     }
   }, [syncVlcBounds, isFullscreen, isSubtitleMenuOpen, videoViewportRef])
 
-  // Transport controls
+  // Transport controls: update UI immediately and send explicit pause/play intent
   const togglePlay = useCallback(() => {
     if (!isTauri()) return
-    invoke('vlc_toggle_play').catch((err) => {
+    const prevPlaying = isPlayingRef.current
+    const nextPaused = prevPlaying
+    const nextPlaying = !nextPaused
+    const mySeq = ++pauseSeqRef.current
+
+    isPlayingRef.current = nextPlaying
+    setIsPlaying(nextPlaying)
+    setControlsVisible(true)
+    markPauseIntent(nextPaused)
+
+    invoke('vlc_set_paused', { paused: nextPaused }).catch((err) => {
+      if (pauseSeqRef.current === mySeq) {
+        clearPauseIntent()
+        isPlayingRef.current = prevPlaying
+        setIsPlaying(prevPlaying)
+      }
       console.warn('Failed to toggle playback:', err)
     })
-    setControlsVisible(true)
-  }, [])
+  }, [markPauseIntent, clearPauseIntent])
+
+  useEffect(() => {
+    togglePlayRef.current = togglePlay
+  }, [togglePlay])
 
   const handleSeek = useCallback(
     (e) => {

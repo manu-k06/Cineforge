@@ -98,6 +98,7 @@ pub fn run() {
             commands::vlc_load,
             commands::vlc_play,
             commands::vlc_pause,
+            commands::vlc_set_paused,
             commands::vlc_toggle_play,
             commands::vlc_stop,
             commands::vlc_seek,

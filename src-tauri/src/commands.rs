@@ -60,6 +60,11 @@ pub fn vlc_pause(state: State<'_, VlcState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn vlc_set_paused(state: State<'_, VlcState>, paused: bool) -> Result<(), String> {
+    get_vlc(&state)?.send(VlcCommand::SetPaused { paused })
+}
+
+#[tauri::command]
 pub fn vlc_toggle_play(state: State<'_, VlcState>) -> Result<(), String> {
     get_vlc(&state)?.send(VlcCommand::TogglePlay)
 }

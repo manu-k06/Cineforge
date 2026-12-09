@@ -75,6 +75,9 @@ pub enum VlcCommand {
     },
     Play,
     Pause,
+    SetPaused {
+        paused: bool,
+    },
     TogglePlay,
     Stop,
     Seek {
@@ -351,6 +354,53 @@ fn state_code_to_str(code: c_int) -> &'static str {
         6 => "ended",
         7 => "error",
         _ => "idle",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VlcPlaybackAction {
+    SetPause(bool),
+    Play,
+    Noop,
+}
+
+/// Maps an explicit `paused` user intent and current LibVLC `state_code` to the
+/// exact LibVLC control action without treating `opening`/`buffering` as play.
+fn resolve_set_paused_action(state_code: c_int, paused: bool) -> VlcPlaybackAction {
+    match state_code {
+        // Playing (3)
+        3 => {
+            if paused {
+                VlcPlaybackAction::SetPause(true)
+            } else {
+                VlcPlaybackAction::Noop
+            }
+        }
+        // Paused (4)
+        4 => {
+            if paused {
+                VlcPlaybackAction::Noop
+            } else {
+                VlcPlaybackAction::SetPause(false)
+            }
+        }
+        // Stopped (5) or Ended (6)
+        5 | 6 => {
+            if paused {
+                VlcPlaybackAction::Noop
+            } else {
+                VlcPlaybackAction::Play
+            }
+        }
+        // Opening (1) or Buffering (2)
+        1 | 2 => {
+            if paused {
+                VlcPlaybackAction::SetPause(true)
+            } else {
+                VlcPlaybackAction::SetPause(false)
+            }
+        }
+        _ => VlcPlaybackAction::Noop,
     }
 }
 
@@ -877,12 +927,14 @@ impl VlcPlayerService {
         let mut load_started_at: Option<Instant> = None;
         let mut first_playing_logged = false;
         let mut first_duration_logged = false;
+        let mut desired_paused: Option<bool> = None;
 
         loop {
             // Drain all pending commands, coalescing repeated SetBounds and Seek requests
             let mut should_exit = false;
             let mut coalesced_bounds: Option<(i32, i32, i32, i32, bool, i32, i32)> = None;
             let mut coalesced_seek: Option<i64> = None;
+            let mut force_emit_state = false;
             loop {
                 match rx.try_recv() {
                     Ok(cmd) => match cmd {
@@ -934,6 +986,7 @@ impl VlcPlayerService {
                             }
 
                             active_media = Some((url.clone(), start_time_ms));
+                            desired_paused = Some(false);
                             buffering_flag.store(false, Ordering::Release);
                             pending_seek_ms = start_time_ms.filter(|&t| t > 0);
                             tracks_emitted = false;
@@ -986,30 +1039,64 @@ impl VlcPlayerService {
                             }
                         }
                         VlcCommand::Play => {
+                            desired_paused = Some(false);
                             let state = unsafe { (lib.libvlc_media_player_get_state)(player) };
-                            if state == 5 || state == 6 {
-                                unsafe { (lib.libvlc_media_player_play)(player) };
-                            } else {
-                                unsafe { (lib.libvlc_media_player_set_pause)(player, 0) };
+                            match resolve_set_paused_action(state, false) {
+                                VlcPlaybackAction::Play => unsafe {
+                                    (lib.libvlc_media_player_play)(player);
+                                },
+                                VlcPlaybackAction::SetPause(false) => unsafe {
+                                    (lib.libvlc_media_player_set_pause)(player, 0);
+                                },
+                                _ => {}
                             }
+                            force_emit_state = true;
                         }
-                        VlcCommand::Pause => unsafe {
-                            (lib.libvlc_media_player_set_pause)(player, 1);
-                        },
+                        VlcCommand::Pause => {
+                            desired_paused = Some(true);
+                            let state = unsafe { (lib.libvlc_media_player_get_state)(player) };
+                            if matches!(
+                                resolve_set_paused_action(state, true),
+                                VlcPlaybackAction::SetPause(true)
+                            ) {
+                                unsafe { (lib.libvlc_media_player_set_pause)(player, 1) };
+                            }
+                            force_emit_state = true;
+                        }
+                        VlcCommand::SetPaused { paused } => {
+                            desired_paused = Some(paused);
+                            let state = unsafe { (lib.libvlc_media_player_get_state)(player) };
+                            match resolve_set_paused_action(state, paused) {
+                                VlcPlaybackAction::SetPause(p) => unsafe {
+                                    (lib.libvlc_media_player_set_pause)(player, if p { 1 } else { 0 });
+                                },
+                                VlcPlaybackAction::Play => unsafe {
+                                    (lib.libvlc_media_player_play)(player);
+                                },
+                                VlcPlaybackAction::Noop => {}
+                            }
+                            force_emit_state = true;
+                        }
                         VlcCommand::TogglePlay => {
                             let state = unsafe { (lib.libvlc_media_player_get_state)(player) };
-                            if state == 3 {
-                                unsafe { (lib.libvlc_media_player_set_pause)(player, 1) };
-                            } else if state == 5 || state == 6 {
-                                unsafe { (lib.libvlc_media_player_play)(player) };
-                            } else {
-                                unsafe { (lib.libvlc_media_player_set_pause)(player, 0) };
+                            let next_paused = !desired_paused.unwrap_or_else(|| state == 3);
+                            desired_paused = Some(next_paused);
+                            match resolve_set_paused_action(state, next_paused) {
+                                VlcPlaybackAction::SetPause(p) => unsafe {
+                                    (lib.libvlc_media_player_set_pause)(player, if p { 1 } else { 0 });
+                                },
+                                VlcPlaybackAction::Play => unsafe {
+                                    (lib.libvlc_media_player_play)(player);
+                                },
+                                VlcPlaybackAction::Noop => {}
                             }
+                            force_emit_state = true;
                         }
                         VlcCommand::Stop => {
                             #[cfg(target_os = "windows")]
                             win_host::set_host_cursor_hidden(false);
                             active_media = None;
+                            desired_paused = None;
                             buffering_flag.store(false, Ordering::Release);
                             pending_seek_ms = None;
                             coalesced_seek = None;
@@ -1167,10 +1254,16 @@ impl VlcPlayerService {
                 }
             }
 
-            // Periodic state & track polling
-            if last_emit.elapsed() >= Duration::from_millis(160) {
+            // Periodic state & track polling (or immediate emission after explicit pause/play)
+            if force_emit_state || last_emit.elapsed() >= Duration::from_millis(160) {
                 last_emit = Instant::now();
-                let state_code = unsafe { (lib.libvlc_media_player_get_state)(player) };
+                let mut state_code = unsafe { (lib.libvlc_media_player_get_state)(player) };
+                // If user requested pause while opening/buffering and VLC just entered Playing (3),
+                // immediately enforce pause so playback does not continue unrequested.
+                if state_code == 3 && desired_paused == Some(true) {
+                    unsafe { (lib.libvlc_media_player_set_pause)(player, 1) };
+                    state_code = unsafe { (lib.libvlc_media_player_get_state)(player) };
+                }
                 if state_code == 6 || state_code == 7 {
                     buffering_flag.store(false, Ordering::Release);
                 }
@@ -1267,7 +1360,8 @@ impl VlcPlayerService {
                     );
                 }
 
-                if state_str != last_state_str
+                if force_emit_state
+                    || state_str != last_state_str
                     || state_code == 3
                     || state_code == 2
                     || state_code == 7
@@ -1497,5 +1591,28 @@ mod tests {
         win_host::set_host_cursor_hidden(true);
         win_host::set_host_cursor_hidden(false);
         assert!(unsafe { win_host::window_under_cineforge_host_pointer(std::ptr::null_mut()) }.is_none());
+    }
+
+    #[test]
+    fn resolve_set_paused_action_handles_all_vlc_states_explicitly() {
+        // 1. Playing (3) -> pause request
+        assert_eq!(resolve_set_paused_action(3, true), VlcPlaybackAction::SetPause(true));
+        assert_eq!(resolve_set_paused_action(3, false), VlcPlaybackAction::Noop);
+
+        // 2. Paused (4) -> play request
+        assert_eq!(resolve_set_paused_action(4, false), VlcPlaybackAction::SetPause(false));
+        assert_eq!(resolve_set_paused_action(4, true), VlcPlaybackAction::Noop);
+
+        // 3 & 4. Opening (1) and Buffering (2) -> pause request must NOT call set_pause(0)
+        assert_eq!(resolve_set_paused_action(1, true), VlcPlaybackAction::SetPause(true));
+        assert_eq!(resolve_set_paused_action(2, true), VlcPlaybackAction::SetPause(true));
+        assert_eq!(resolve_set_paused_action(1, false), VlcPlaybackAction::SetPause(false));
+        assert_eq!(resolve_set_paused_action(2, false), VlcPlaybackAction::SetPause(false));
+
+        // 5 & 6. Stopped (5) and Ended (6) -> play request calls play(); pause is noop
+        assert_eq!(resolve_set_paused_action(5, false), VlcPlaybackAction::Play);
+        assert_eq!(resolve_set_paused_action(6, false), VlcPlaybackAction::Play);
+        assert_eq!(resolve_set_paused_action(5, true), VlcPlaybackAction::Noop);
+        assert_eq!(resolve_set_paused_action(6, true), VlcPlaybackAction::Noop);
     }
 }

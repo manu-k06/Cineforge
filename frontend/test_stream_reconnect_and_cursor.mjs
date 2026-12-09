@@ -15,6 +15,10 @@ import {
   resolveVlcTimeUpdate,
   isShortcutBlockedTarget,
 } from './src/utils/seekState.js'
+import {
+  PLAYBACK_INTENT_TIMEOUT_MS,
+  resolveVlcPlayingState,
+} from './src/utils/playbackState.js'
 
 console.log('--- Testing Fix 1: Clean WatchPage Exit & Flow Restart on Telegram Reconnect ---')
 
@@ -199,3 +203,86 @@ assert(vlcHookSrc.includes('activeSeekTargetMsRef'))
 assert(vlcHookSrc.includes('clearAllSeekState()'))
 assert(vlcHookSrc.includes('setControlsVisible(true)'))
 console.log('PASS: Phase 1 seek-state protection & shortcut conflict tests passed!')
+
+// --- Testing Play/Pause Explicit Intent & Stale-State Protection ---
+console.log('--- Testing Play/Pause Explicit Intent & Stale-State Protection ---')
+assert.equal(PLAYBACK_INTENT_TIMEOUT_MS, 2000)
+
+// Stale playing tick while pause intent is active cannot flip UI back to playing
+const stalePlaying = resolveVlcPlayingState({
+  activeDesiredPaused: true,
+  reportedState: 'playing',
+})
+assert.equal(stalePlaying.clearIntent, false)
+assert.equal(stalePlaying.acceptReportedPlaying, false)
+
+// Stale buffering/opening tick while pause intent is active is ignored
+for (const bufState of ['buffering', 'opening']) {
+  const res = resolveVlcPlayingState({
+    activeDesiredPaused: true,
+    reportedState: bufState,
+  })
+  assert.equal(res.clearIntent, false)
+  assert.equal(res.acceptReportedPlaying, false)
+}
+
+// Authoritative paused state clears pause intent and confirms isPlaying=false
+const confirmedPaused = resolveVlcPlayingState({
+  activeDesiredPaused: true,
+  reportedState: 'paused',
+})
+assert.equal(confirmedPaused.clearIntent, true)
+assert.equal(confirmedPaused.acceptReportedPlaying, true)
+assert.equal(confirmedPaused.isPlaying, false)
+
+// Stale paused tick while play intent is active is ignored
+const stalePaused = resolveVlcPlayingState({
+  activeDesiredPaused: false,
+  reportedState: 'paused',
+})
+assert.equal(stalePaused.clearIntent, false)
+assert.equal(stalePaused.acceptReportedPlaying, false)
+
+// Authoritative playing state clears play intent and confirms isPlaying=true
+const confirmedPlaying = resolveVlcPlayingState({
+  activeDesiredPaused: false,
+  reportedState: 'playing',
+})
+assert.equal(confirmedPlaying.clearIntent, true)
+assert.equal(confirmedPlaying.acceptReportedPlaying, true)
+assert.equal(confirmedPlaying.isPlaying, true)
+
+// Terminal states clear intent and force isPlaying=false
+for (const terminal of ['error', 'ended', 'idle', 'stopped']) {
+  const res = resolveVlcPlayingState({
+    activeDesiredPaused: false,
+    reportedState: terminal,
+  })
+  assert.equal(res.clearIntent, true)
+  assert.equal(res.acceptReportedPlaying, true)
+  assert.equal(res.isPlaying, false)
+}
+
+// Verify useVlcPlayer.js sends explicit vlc_set_paused, restores on error, and unifies surface-click
+assert(vlcHookSrc.includes("invoke('vlc_set_paused', { paused: nextPaused })"))
+assert(vlcHookSrc.includes('setIsPlaying(prevPlaying)'))
+assert(vlcHookSrc.includes('togglePlayRef.current?.()'))
+assert(!vlcHookSrc.includes('[play_pause_diag'))
+console.log('PASS: Play/pause explicit intent & stale-state protection tests passed!')
+
+// --- Testing App Resume Lifecycle & Details Artwork Recovery ---
+console.log('--- Testing App Resume Lifecycle & Details Artwork Recovery ---')
+const appSrc = fs.readFileSync(new URL('src/App.jsx', import.meta.url), 'utf8')
+const detailsSrc = fs.readFileSync(new URL('src/stremio-ui/Details/Details.jsx', import.meta.url), 'utf8')
+// Telegram session sync effect must have an empty dependency array (no re-bind on every render)
+assert(appSrc.includes('watchSessionActiveRef.current'))
+assert(appSrc.includes('fromFocus: true'))
+assert(!appSrc.includes('[resume_diag'))
+// Bootstrap focus refresh skips setCloudBootstrap when payload is unchanged
+assert(appSrc.includes('sameAnnouncements && sameMaintenance && sameSettings'))
+// Details artwork handles error, fallback poster, and single visibilitychange/pageshow retry
+assert(detailsSrc.includes('backdropRetryCount === 0'))
+assert(detailsSrc.includes('setUsePosterFallback(true)'))
+assert(detailsSrc.includes("document.addEventListener('visibilitychange', handleResumeArtwork)"))
+assert(!detailsSrc.includes('[resume_diag'))
+console.log('PASS: App resume lifecycle & Details artwork recovery tests passed!')

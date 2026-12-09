@@ -177,7 +177,19 @@ export default function App() {
       if (now - lastFetchedAt < 30_000) return
       lastFetchedAt = now
       fetchCloudBootstrap().then((data) => {
-        if (data) setCloudBootstrap(data)
+        if (!data) return
+        setCloudBootstrap((prev) => {
+          const sameAnnouncements =
+            JSON.stringify(prev?.announcements || []) === JSON.stringify(data.announcements || [])
+          const sameMaintenance =
+            JSON.stringify(prev?.maintenance || {}) === JSON.stringify(data.maintenance || {})
+          const sameSettings =
+            JSON.stringify(prev?.settings || {}) === JSON.stringify(data.settings || {})
+          if (sameAnnouncements && sameMaintenance && sameSettings) {
+            return prev
+          }
+          return data
+        })
       })
     }
 
@@ -1055,13 +1067,25 @@ export default function App() {
     setCurrentView('browse')
   }
 
+  const watchSessionActiveRef = useRef(false)
+  const resetWatchRef = useRef(resetWatchToHomeOnTelegramChange)
+  watchSessionActiveRef.current =
+    currentView === 'watch' || Boolean(activeDelivery) || isPreparingStream
+  resetWatchRef.current = resetWatchToHomeOnTelegramChange
+
   // Monitor Telegram disconnect / account-switch / reconnect events to exit WatchPage cleanly
   useEffect(() => {
     let disposed = false
+    let lastStatusCheckAt = 0
 
-    const syncTelegramSession = async (overrideStatus = null) => {
+    const syncTelegramSession = async (overrideStatus = null, { fromFocus = false } = {}) => {
       let statusPayload = overrideStatus
       if (!statusPayload) {
+        const now = Date.now()
+        if (fromFocus && now - lastStatusCheckAt < 5_000) {
+          return
+        }
+        lastStatusCheckAt = now
         try {
           statusPayload = await getTelegramAuthStatus()
         } catch {
@@ -1078,8 +1102,8 @@ export default function App() {
         didTelegramSessionInvalidate(prevSnapshot, nextSnapshot) ||
         didTelegramSessionReconnect(prevSnapshot, nextSnapshot)
 
-      if (sessionChanged && (currentView === 'watch' || activeDelivery || isPreparingStream)) {
-        resetWatchToHomeOnTelegramChange()
+      if (sessionChanged && watchSessionActiveRef.current) {
+        resetWatchRef.current()
       }
     }
 
@@ -1089,18 +1113,21 @@ export default function App() {
     const onOwnerSynced = () => {
       syncTelegramSession(null)
     }
+    const onFocusSync = () => {
+      syncTelegramSession(null, { fromFocus: true })
+    }
 
     syncTelegramSession(null)
     window.addEventListener('cineforge-telegram-session-changed', onSessionChanged)
     window.addEventListener('cineforge-telegram-owner-synced', onOwnerSynced)
-    window.addEventListener('focus', onOwnerSynced)
+    window.addEventListener('focus', onFocusSync)
     return () => {
       disposed = true
       window.removeEventListener('cineforge-telegram-session-changed', onSessionChanged)
       window.removeEventListener('cineforge-telegram-owner-synced', onOwnerSynced)
-      window.removeEventListener('focus', onOwnerSynced)
+      window.removeEventListener('focus', onFocusSync)
     }
-  })
+  }, [])
 
   // Global '/' keyboard shortcut to open search modal
   useEffect(() => {
