@@ -10,6 +10,22 @@ pub const MAX_TELEGRAM_CHUNK_SIZE: usize = 512 * 1024;
 pub const SMALL_PROBE_THRESHOLD_BYTES: u64 = 128 * 1024;
 /// Probe ranges at or below 256 KiB use 256 KiB blocks.
 pub const MEDIUM_PROBE_THRESHOLD_BYTES: u64 = 256 * 1024;
+/// Default read-ahead window (12 MiB) for open-ended HTTP `Range: bytes=<start>-` requests.
+/// Prevents a single LibVLC seek from expanding to the end of a multi-gigabyte file.
+pub const DEFAULT_OPEN_ENDED_READ_AHEAD_BYTES: u64 = 12 * 1024 * 1024;
+/// Minimum configurable read-ahead window (4 MiB) for open-ended HTTP ranges.
+pub const MIN_OPEN_ENDED_READ_AHEAD_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum configurable read-ahead window (32 MiB) for open-ended HTTP ranges.
+pub const MAX_OPEN_ENDED_READ_AHEAD_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Returns the configured open-ended HTTP range read-ahead window in bytes.
+pub fn open_ended_read_ahead_bytes() -> u64 {
+    std::env::var("CINEFORGE_STREAM_READ_AHEAD_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(MIN_OPEN_ENDED_READ_AHEAD_BYTES, MAX_OPEN_ENDED_READ_AHEAD_BYTES))
+        .unwrap_or(DEFAULT_OPEN_ENDED_READ_AHEAD_BYTES)
+}
 
 /// Inclusive HTTP byte range `[start, end]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +55,38 @@ pub struct AlignedBlock {
 ///
 /// Supports `None` (full file), `bytes=<start>-<end>`, and `bytes=<start>-`.
 pub fn parse_http_range(header: Option<&str>, total_size: u64) -> Result<ByteRange, StreamError> {
+    parse_http_range_inner(header, total_size).map(|(range, _)| range)
+}
+
+/// Parses an optional HTTP `Range` header for media streaming, bounding open-ended
+/// `bytes=<start>-` requests to at most `max_open_ended_window` bytes (clamped to `total_size - 1`).
+///
+/// Explicit `bytes=<start>-<end>` ranges and `None` (full-file) requests preserve exact semantics.
+pub fn parse_bounded_media_range(
+    header: Option<&str>,
+    total_size: u64,
+    max_open_ended_window: u64,
+) -> Result<ByteRange, StreamError> {
+    let (range, is_open_ended) = parse_http_range_inner(header, total_size)?;
+    if !is_open_ended {
+        return Ok(range);
+    }
+
+    let window = max_open_ended_window.max(1);
+    let bounded_end = range
+        .start
+        .saturating_add(window - 1)
+        .min(total_size - 1);
+    Ok(ByteRange {
+        start: range.start,
+        end: bounded_end,
+    })
+}
+
+fn parse_http_range_inner(
+    header: Option<&str>,
+    total_size: u64,
+) -> Result<(ByteRange, bool), StreamError> {
     if total_size == 0 {
         return Err(StreamError::InvalidDocumentMetadata(
             "cannot serve byte range for empty file".to_string(),
@@ -46,10 +94,13 @@ pub fn parse_http_range(header: Option<&str>, total_size: u64) -> Result<ByteRan
     }
 
     let Some(raw) = header else {
-        return Ok(ByteRange {
-            start: 0,
-            end: total_size - 1,
-        });
+        return Ok((
+            ByteRange {
+                start: 0,
+                end: total_size - 1,
+            },
+            false,
+        ));
     };
 
     let trimmed = raw.trim();
@@ -81,7 +132,8 @@ pub fn parse_http_range(header: Option<&str>, total_size: u64) -> Result<ByteRan
         return Err(StreamError::RangeNotSatisfiable { total_size });
     }
 
-    let end = if end_str.is_empty() {
+    let is_open_ended = end_str.is_empty();
+    let end = if is_open_ended {
         total_size - 1
     } else {
         let parsed_end: u64 = end_str
@@ -95,7 +147,7 @@ pub fn parse_http_range(header: Option<&str>, total_size: u64) -> Result<ByteRan
         parsed_end.min(total_size - 1)
     };
 
-    Ok(ByteRange { start, end })
+    Ok((ByteRange { start, end }, is_open_ended))
 }
 
 /// Selects a Telegram-compliant block size (multiple of 4 KiB, capped at 512 KiB).
@@ -276,6 +328,61 @@ mod tests {
                 }
             ),
             MAX_TELEGRAM_CHUNK_SIZE
+        );
+    }
+
+    #[test]
+    fn bounded_media_range_caps_open_ended_requests_and_clamps_eof() {
+        let total_size = 2_000_000_000_u64;
+        let window = DEFAULT_OPEN_ENDED_READ_AHEAD_BYTES; // 12 MiB
+
+        // Initial open-ended request: bytes=0- -> 0..(12 MiB - 1)
+        assert_eq!(
+            parse_bounded_media_range(Some("bytes=0-"), total_size, window).unwrap(),
+            ByteRange {
+                start: 0,
+                end: window - 1,
+            }
+        );
+
+        // Mid-file seek open-ended request: bytes=537927463- -> bounded to 12 MiB
+        let seek_start = 537_927_463_u64;
+        let bounded =
+            parse_bounded_media_range(Some(&format!("bytes={seek_start}-")), total_size, window)
+                .unwrap();
+        assert_eq!(bounded.start, seek_start);
+        assert_eq!(bounded.len(), window);
+
+        // Near EOF: clamps to total_size - 1
+        let near_eof = total_size - 1_000_000;
+        assert_eq!(
+            parse_bounded_media_range(Some(&format!("bytes={near_eof}-")), total_size, window)
+                .unwrap(),
+            ByteRange {
+                start: near_eof,
+                end: total_size - 1,
+            }
+        );
+
+        // Explicit range larger than window preserves explicit end
+        let explicit_end = seek_start + (window * 2) - 1;
+        assert_eq!(
+            parse_bounded_media_range(
+                Some(&format!("bytes={seek_start}-{explicit_end}")),
+                total_size,
+                window,
+            )
+            .unwrap(),
+            ByteRange {
+                start: seek_start,
+                end: explicit_end,
+            }
+        );
+
+        // No Range header preserves full-file range
+        assert_eq!(
+            parse_bounded_media_range(None, 1000, window).unwrap(),
+            ByteRange { start: 0, end: 999 }
         );
     }
 }

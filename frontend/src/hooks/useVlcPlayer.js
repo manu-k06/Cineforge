@@ -1,6 +1,12 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import {
+  SEEK_PENDING_TIMEOUT_MS,
+  computeSkipTargetSeconds,
+  resolveVlcTimeUpdate,
+  isShortcutBlockedTarget,
+} from '../utils/seekState'
 
 /**
  * Manages embedded LibVLC playback, native viewport bounds synchronization,
@@ -40,6 +46,39 @@ export function useVlcPlayer({
   const hasAutoReconnectedRef = useRef(false)
   const hideTimeoutRef = useRef(null)
   const isFullscreenRef = useRef(false)
+  const seekTimerRef = useRef(null)
+  const pendingSeekMsRef = useRef(null)
+  const activeSeekTargetMsRef = useRef(null)
+  const activeSeekTimeoutRef = useRef(null)
+  const seekSeqRef = useRef(0)
+
+  const clearPendingSeek = useCallback(() => {
+    activeSeekTargetMsRef.current = null
+    if (activeSeekTimeoutRef.current) {
+      clearTimeout(activeSeekTimeoutRef.current)
+      activeSeekTimeoutRef.current = null
+    }
+  }, [])
+
+  const clearAllSeekState = useCallback(() => {
+    if (seekTimerRef.current) {
+      clearTimeout(seekTimerRef.current)
+      seekTimerRef.current = null
+    }
+    pendingSeekMsRef.current = null
+    clearPendingSeek()
+  }, [clearPendingSeek])
+
+  const markPendingSeek = useCallback((targetMs) => {
+    activeSeekTargetMsRef.current = targetMs
+    if (activeSeekTimeoutRef.current) {
+      clearTimeout(activeSeekTimeoutRef.current)
+    }
+    activeSeekTimeoutRef.current = setTimeout(() => {
+      activeSeekTimeoutRef.current = null
+      activeSeekTargetMsRef.current = null
+    }, SEEK_PENDING_TIMEOUT_MS)
+  }, [])
 
   useEffect(() => {
     currentTimeRef.current = currentTime
@@ -179,15 +218,32 @@ export function useVlcPlayer({
         const st = p.state || 'idle'
         setIsPlaying(st === 'playing')
         setIsBuffering(st === 'opening' || st === 'buffering')
-        if (typeof p.timeMs === 'number') setCurrentTime(p.timeMs / 1000)
-        if (typeof p.durationMs === 'number' && p.durationMs > 0) setDuration(p.durationMs / 1000)
+        const timeDecision = resolveVlcTimeUpdate({
+          activeTargetMs: activeSeekTargetMsRef.current,
+          reportedTimeMs: p.timeMs,
+          state: st,
+        })
+        if (timeDecision.clearPendingSeek) {
+          clearPendingSeek()
+        }
+        if (timeDecision.acceptReportedTime) {
+          const nextSec = p.timeMs / 1000
+          currentTimeRef.current = nextSec
+          setCurrentTime(nextSec)
+        }
+        if (typeof p.durationMs === 'number' && p.durationMs > 0) {
+          durationRef.current = p.durationMs / 1000
+          setDuration(p.durationMs / 1000)
+        }
         if (typeof p.volume === 'number' && p.volume >= 0) setVolume(p.volume / 100)
         if (typeof p.muted === 'boolean') setIsMuted(p.muted)
 
         if (st === 'ended' && !endedTriggeredRef.current) {
           endedTriggeredRef.current = true
+          clearAllSeekState()
           latestEventDepsRef.current.onVideoEnded?.(durationRef.current)
         } else if (st === 'error') {
+          clearAllSeekState()
           const {
             onReconnectStream: reconnectFn,
             candidate: curCand,
@@ -252,6 +308,7 @@ export function useVlcPlayer({
   useEffect(() => {
     if (!isTauri()) return
     if (!streamUrl) {
+      clearAllSeekState()
       if (pendingStopTimerRef.current) {
         clearTimeout(pendingStopTimerRef.current)
         pendingStopTimerRef.current = null
@@ -274,6 +331,7 @@ export function useVlcPlayer({
     }
 
     if (activeLoadedStreamRef.current !== streamKey) {
+      clearAllSeekState()
       endedTriggeredRef.current = false
       hasAutoReconnectedRef.current = false
       setHasPlaybackError(false)
@@ -287,13 +345,14 @@ export function useVlcPlayer({
     }
 
     return () => {
+      clearAllSeekState()
       pendingStopTimerRef.current = setTimeout(() => {
         pendingStopTimerRef.current = null
         activeLoadedStreamRef.current = null
         invoke('vlc_stop').catch(() => {})
       }, 60)
     }
-  }, [streamUrl, initialProgressSeconds])
+  }, [streamUrl, initialProgressSeconds, clearAllSeekState])
 
   // Keep native Win32 LibVLC child HWND aligned with videoViewportRef (deduplicated)
   const lastVlcBoundsRef = useRef(null)
@@ -392,54 +451,82 @@ export function useVlcPlayer({
     setControlsVisible(true)
   }, [])
 
-  const seekTimerRef = useRef(null)
-  const pendingSeekMsRef = useRef(null)
-  const handleSeek = useCallback((e) => {
-    const time = parseFloat(e.target.value)
-    setCurrentTime(time)
-    if (isTauri()) {
-      pendingSeekMsRef.current = Math.round(time * 1000)
-      if (!seekTimerRef.current) {
-        seekTimerRef.current = setTimeout(() => {
-          seekTimerRef.current = null
-          const targetMs = pendingSeekMsRef.current
-          if (typeof targetMs === 'number') {
-            pendingSeekMsRef.current = null
-            invoke('vlc_seek', { timeMs: targetMs }).catch(() => {})
-          }
-        }, 90)
+  const handleSeek = useCallback(
+    (e) => {
+      const time = parseFloat(e.target.value)
+      if (!Number.isFinite(time) || !Number.isFinite(durationRef.current) || durationRef.current <= 0) {
+        return
       }
-    }
-  }, [])
+      const clamped = Math.max(0, Math.min(durationRef.current, time))
+      const targetMs = Math.round(clamped * 1000)
+      currentTimeRef.current = clamped
+      setCurrentTime(clamped)
+      setControlsVisible(true)
+      markPendingSeek(targetMs)
+      if (isTauri()) {
+        pendingSeekMsRef.current = targetMs
+        if (!seekTimerRef.current) {
+          seekTimerRef.current = setTimeout(() => {
+            seekTimerRef.current = null
+            const flushMs = pendingSeekMsRef.current
+            if (typeof flushMs === 'number') {
+              pendingSeekMsRef.current = null
+              const mySeq = ++seekSeqRef.current
+              markPendingSeek(flushMs)
+              invoke('vlc_seek', { timeMs: flushMs }).catch(() => {
+                if (seekSeqRef.current === mySeq) {
+                  clearPendingSeek()
+                }
+              })
+            }
+          }, 90)
+        }
+      }
+    },
+    [markPendingSeek, clearPendingSeek]
+  )
 
   const skipTime = useCallback(
     (seconds) => {
-      const target = Math.max(0, Math.min(durationRef.current || 0, currentTimeRef.current + seconds))
+      const baseSeconds =
+        activeSeekTargetMsRef.current != null
+          ? activeSeekTargetMsRef.current / 1000
+          : currentTimeRef.current
+      const target = computeSkipTargetSeconds({
+        currentSeconds: baseSeconds,
+        durationSeconds: durationRef.current,
+        offsetSeconds: seconds,
+      })
+      if (target === null) {
+        return
+      }
+      if (seekTimerRef.current) {
+        clearTimeout(seekTimerRef.current)
+        seekTimerRef.current = null
+        pendingSeekMsRef.current = null
+      }
+      const targetMs = Math.round(target * 1000)
+      const mySeq = ++seekSeqRef.current
       currentTimeRef.current = target
       setCurrentTime(target)
+      setControlsVisible(true)
+      markPendingSeek(targetMs)
       if (isTauri()) {
-        invoke('vlc_seek', { timeMs: Math.round(target * 1000) }).catch(() => {})
+        invoke('vlc_seek', { timeMs: targetMs }).catch(() => {
+          if (seekSeqRef.current === mySeq) {
+            clearPendingSeek()
+          }
+        })
       }
     },
-    []
+    [markPendingSeek, clearPendingSeek]
   )
 
   // Watch screen keyboard shortcuts; cleaned up on unmount
   useEffect(() => {
-    const isEditableTarget = (target) => {
-      if (!(target instanceof Element)) return false
-      const tag = target.tagName
-      if (tag === 'TEXTAREA' || tag === 'SELECT') return true
-      if (tag === 'INPUT') {
-        const type = (target.getAttribute('type') || 'text').toLowerCase()
-        return !['range', 'button', 'submit', 'reset', 'checkbox', 'radio'].includes(type)
-      }
-      return Boolean(target.isContentEditable || target.closest('[contenteditable="true"]'))
-    }
-
     const handleKeyDown = (e) => {
       if (e.defaultPrevented || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return
-      if (isEditableTarget(e.target)) return
+      if (isShortcutBlockedTarget(e.target)) return
 
       if (e.code === 'Space' || e.key === ' ') {
         e.preventDefault()

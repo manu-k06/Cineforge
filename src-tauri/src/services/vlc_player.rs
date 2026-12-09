@@ -356,29 +356,110 @@ fn state_code_to_str(code: c_int) -> &'static str {
 
 #[cfg(target_os = "windows")]
 pub mod win_host {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
     use tauri::{AppHandle, Emitter};
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        CreateRectRgn, DeleteObject, GetStockObject, SetWindowRgn, BLACK_BRUSH,
+        CreateRectRgn, DeleteObject, GetStockObject, PtInRect, SetWindowRgn, BLACK_BRUSH,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, EnumChildWindows, GetClassNameW, GetParent, PostMessageW,
-        RegisterClassExW, SetCursor, SetWindowPos, CS_DBLCLKS, HWND_BOTTOM, HWND_TOP,
-        SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-        WM_CLOSE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_SETCURSOR, WNDCLASSEXW,
-        WS_CHILD, WS_CLIPCHILDREN,
+        CreateWindowExW, DefWindowProcW, EnumChildWindows, GetAncestor, GetClassNameW,
+        GetCursorPos, GetForegroundWindow, GetParent, GetWindowRect, IsChild, IsWindow,
+        IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetWindowPos,
+        WindowFromPoint, CS_DBLCLKS, GA_ROOT, HWND_BOTTOM, HWND_TOP, IDC_ARROW, SWP_HIDEWINDOW, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WM_APP, WM_CLOSE, WM_DESTROY,
+        WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_SETCURSOR, WNDCLASSEXW, WS_CHILD,
+        WS_CLIPCHILDREN,
     };
+
+    const WM_CINEFORGE_SYNC_CURSOR: u32 = WM_APP + 42;
 
     static HOST_APP_HANDLE: Mutex<Option<AppHandle>> = Mutex::new(None);
     static LAST_MOUSEMOVE: Mutex<Option<Instant>> = Mutex::new(None);
     static HIDE_HOST_CURSOR: AtomicBool = AtomicBool::new(false);
+    static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
+
+    pub fn set_host_hwnd(hwnd: isize) {
+        HOST_HWND.store(hwnd, Ordering::SeqCst);
+    }
 
     pub fn set_host_cursor_hidden(hidden: bool) {
-        HIDE_HOST_CURSOR.store(hidden, Ordering::SeqCst);
+        let prev = HIDE_HOST_CURSOR.swap(hidden, Ordering::SeqCst);
+        let host_raw = HOST_HWND.load(Ordering::SeqCst);
+        if prev != hidden && host_raw != 0 {
+            let hwnd = host_raw as HWND;
+            if unsafe { IsWindow(hwnd) } != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        hwnd,
+                        WM_CINEFORGE_SYNC_CURSOR,
+                        usize::from(hidden),
+                        0,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Returns the window under the pointer only when Cineforge is the foreground window
+    /// and the pointer lies inside `CineforgeVlcHost`'s bounds (over `hwnd`, a LibVLC child,
+    /// or the same-window WebView2 overlay). Prevents touching cursors of unrelated windows.
+    pub(super) unsafe fn window_under_cineforge_host_pointer(hwnd: HWND) -> Option<HWND> {
+        unsafe {
+            if hwnd.is_null() || IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 {
+                return None;
+            }
+            let root = GetAncestor(hwnd, GA_ROOT);
+            if root.is_null() || GetForegroundWindow() != root {
+                return None;
+            }
+            let mut pt = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) == 0 {
+                return None;
+            }
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(hwnd, &mut rect) == 0 || PtInRect(&rect, pt) == 0 {
+                return None;
+            }
+            let under = WindowFromPoint(pt);
+            if under.is_null() {
+                return None;
+            }
+            if under == hwnd || IsChild(hwnd, under) != 0 || GetAncestor(under, GA_ROOT) == root {
+                Some(under)
+            } else {
+                None
+            }
+        }
+    }
+
+    unsafe fn apply_host_cursor_visibility(hwnd: HWND, hidden: bool) {
+        let Some(under) = (unsafe { window_under_cineforge_host_pointer(hwnd) }) else {
+            return;
+        };
+
+        if hidden {
+            unsafe { SetCursor(std::ptr::null_mut()) };
+        } else {
+            let arrow = unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) };
+            if !arrow.is_null() {
+                unsafe { SetCursor(arrow) };
+            }
+        }
+
+        // If WebView2 or a child window sits at the pointer, nudge its WM_SETCURSOR handler
+        // so stationary cursor transitions take effect immediately without waiting for mouse move.
+        if under != hwnd {
+            let _ = unsafe { PostMessageW(under, WM_SETCURSOR, under as WPARAM, 1) };
+        }
     }
 
     pub fn set_event_app_handle(app: AppHandle) {
@@ -408,6 +489,11 @@ pub mod win_host {
                     }
                 }
             }
+            WM_CINEFORGE_SYNC_CURSOR => {
+                let hidden = HIDE_HOST_CURSOR.load(Ordering::SeqCst);
+                unsafe { apply_host_cursor_visibility(hwnd, hidden) };
+                return 0;
+            }
             WM_SETCURSOR => {
                 if HIDE_HOST_CURSOR.load(Ordering::SeqCst) {
                     unsafe { SetCursor(std::ptr::null_mut()) };
@@ -416,7 +502,10 @@ pub mod win_host {
             }
             WM_MOUSEMOVE => {
                 if HIDE_HOST_CURSOR.swap(false, Ordering::SeqCst) {
-                    let _ = unsafe { DefWindowProcW(hwnd, WM_SETCURSOR, hwnd as WPARAM, 1) };
+                    let arrow = unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) };
+                    if !arrow.is_null() {
+                        unsafe { SetCursor(arrow) };
+                    }
                 }
                 let should_emit = if let Ok(mut guard) = LAST_MOUSEMOVE.lock() {
                     let now = Instant::now();
@@ -437,6 +526,15 @@ pub mod win_host {
                         }
                     }
                 }
+            }
+            WM_DESTROY => {
+                let _ = HOST_HWND.compare_exchange(
+                    hwnd as isize,
+                    0,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                HIDE_HOST_CURSOR.store(false, Ordering::SeqCst);
             }
             _ => {}
         }
@@ -546,6 +644,7 @@ pub mod win_host {
         if hwnd.is_null() {
             return Err("Failed to create Win32 child host window for LibVLC.".to_string());
         }
+        set_host_hwnd(hwnd as isize);
         unsafe { ensure_behind_webview(parent_hwnd as HWND, hwnd) };
         Ok(hwnd as isize)
     }
@@ -796,6 +895,7 @@ impl VlcPlayerService {
                             {
                                 win_host::set_event_app_handle(app);
                                 if host_hwnd != 0 {
+                                    win_host::set_host_hwnd(host_hwnd);
                                     child_hwnd = host_hwnd as windows_sys::Win32::Foundation::HWND;
                                     unsafe {
                                         (lib.libvlc_media_player_set_hwnd)(
@@ -1151,6 +1251,7 @@ impl VlcPlayerService {
                 if state_code == 6 || state_code == 7 {
                     active_media = None;
                 }
+
                 if state_str != last_state_str {
                     log::info!(
                         "[timing] VLC state -> {} (time={}ms)",
@@ -1387,5 +1488,14 @@ mod tests {
         }
 
         unsafe { (lib.libvlc_release)(instance) };
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn host_cursor_hidden_toggle_without_window_is_safe_and_scoped() {
+        win_host::set_host_hwnd(0);
+        win_host::set_host_cursor_hidden(true);
+        win_host::set_host_cursor_hidden(false);
+        assert!(unsafe { win_host::window_under_cineforge_host_pointer(std::ptr::null_mut()) }.is_none());
     }
 }

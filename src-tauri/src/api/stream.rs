@@ -202,15 +202,7 @@ pub async fn rust_stream_media_handler(
     // chunk before committing HTTP response headers.
     let mut rx = opened.receiver;
     let first_chunk = match rx.recv().await {
-        Some(Ok(bytes)) if !bytes.is_empty() => {
-            log::info!(
-                "[timing] Rust first-byte latency: /api/stream/rust/{} ({} bytes) at {}ms",
-                message_id,
-                bytes.len(),
-                req_start.elapsed().as_millis()
-            );
-            bytes
-        }
+        Some(Ok(bytes)) if !bytes.is_empty() => bytes,
         Some(Ok(_)) => {
             opened.cancel.cancel();
             state.rust_streamer.unregister_stream(opened.stream_id);
@@ -508,5 +500,73 @@ mod tests {
             .unwrap();
         let resp = router.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn open_ended_ranges_are_bounded_and_clamp_at_eof() {
+        use crate::services::telegram_streamer::range::DEFAULT_OPEN_ENDED_READ_AHEAD_BYTES;
+
+        let total_size = 14 * 1024 * 1024; // 14 MiB (> 12 MiB window)
+        let payload: Vec<u8> = (0..total_size).map(|i| (i % 251) as u8).collect();
+        let (router, _, token) = test_router_with_data(payload.clone(), false, None).await;
+        let window = DEFAULT_OPEN_ENDED_READ_AHEAD_BYTES as usize;
+
+        // 1. Initial open-ended request: bytes=0- -> bounded to 12 MiB
+        let req0 = Request::builder()
+            .uri(format!("/api/stream/rust/77?hash={token}"))
+            .header(header::RANGE, "bytes=0-")
+            .body(Body::empty())
+            .unwrap();
+        let resp0 = router.clone().oneshot(req0).await.unwrap();
+        assert_eq!(resp0.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp0.headers().get(header::CONTENT_RANGE).unwrap(),
+            &format!("bytes 0-{}/{}", window - 1, total_size)
+        );
+        assert_eq!(
+            resp0.headers().get(header::CONTENT_LENGTH).unwrap(),
+            &window.to_string()
+        );
+        let body0 = to_bytes(resp0.into_body(), window + 1024).await.unwrap();
+        assert_eq!(body0.len(), window);
+        assert_eq!(&body0[..], &payload[0..window]);
+
+        // 2. Mid-file seek open-ended request: bytes=1048576- -> bounded to 12 MiB
+        let seek_start = 1024 * 1024;
+        let req_seek = Request::builder()
+            .uri(format!("/api/stream/rust/77?hash={token}"))
+            .header(header::RANGE, format!("bytes={seek_start}-"))
+            .body(Body::empty())
+            .unwrap();
+        let resp_seek = router.clone().oneshot(req_seek).await.unwrap();
+        assert_eq!(resp_seek.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp_seek.headers().get(header::CONTENT_RANGE).unwrap(),
+            &format!("bytes {}-{}/{}", seek_start, seek_start + window - 1, total_size)
+        );
+        assert_eq!(
+            resp_seek.headers().get(header::CONTENT_LENGTH).unwrap(),
+            &window.to_string()
+        );
+
+        // 3. Near EOF open-ended request clamps cleanly to total_size - 1
+        let eof_start = total_size - 500_000;
+        let req_eof = Request::builder()
+            .uri(format!("/api/stream/rust/77?hash={token}"))
+            .header(header::RANGE, format!("bytes={eof_start}-"))
+            .body(Body::empty())
+            .unwrap();
+        let resp_eof = router.clone().oneshot(req_eof).await.unwrap();
+        assert_eq!(resp_eof.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp_eof.headers().get(header::CONTENT_RANGE).unwrap(),
+            &format!("bytes {}-{}/{}", eof_start, total_size - 1, total_size)
+        );
+        assert_eq!(
+            resp_eof.headers().get(header::CONTENT_LENGTH).unwrap(),
+            "500000"
+        );
+        let body_eof = to_bytes(resp_eof.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(&body_eof[..], &payload[eof_start..total_size]);
     }
 }

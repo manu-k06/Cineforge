@@ -23,7 +23,7 @@ use super::download::{
 use super::error::StreamError;
 use super::extract_forwarded_document_meta;
 use super::location::{validate_forwarded_document_meta, ForwardedDocumentMeta};
-use super::range::{parse_http_range, ByteRange};
+use super::range::{open_ended_read_ahead_bytes, parse_bounded_media_range, ByteRange};
 use super::token::StreamTokenSigner;
 use crate::services::bot_provisioning::BotProvisioningService;
 use crate::services::storage::{
@@ -1193,7 +1193,11 @@ impl TelegramStreamerService {
             return Err(StreamError::InvalidRange("invalid stream token".to_string()));
         }
 
-        let range = parse_http_range(range_header, meta.total_size)?;
+        let range = parse_bounded_media_range(
+            range_header,
+            meta.total_size,
+            open_ended_read_ahead_bytes(),
+        )?;
         let is_partial = range_header.is_some();
 
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::SeqCst);

@@ -9,6 +9,12 @@ import {
   isCurrentPlaybackGeneration,
 } from './src/utils/streamReconnect.js'
 import { shouldHideWatchCursor } from './src/utils/cinemaCursor.js'
+import {
+  SEEK_PENDING_TIMEOUT_MS,
+  computeSkipTargetSeconds,
+  resolveVlcTimeUpdate,
+  isShortcutBlockedTarget,
+} from './src/utils/seekState.js'
 
 console.log('--- Testing Fix 1: Clean WatchPage Exit & Flow Restart on Telegram Reconnect ---')
 
@@ -81,6 +87,15 @@ assert.equal(shouldHideWatchCursor({ ...basePlayingState, hasOpenModalOrMenu: tr
 assert.equal(shouldHideWatchCursor({ ...basePlayingState, hasFocusedControl: true }), false)
 assert.equal(shouldHideWatchCursor({ ...basePlayingState, isHoveringControls: true }), false)
 
+// 8. Verify WatchPage & Player.module.css keep unified cursor state, CSS rule, and cleanup on unmount
+const watchPageSrc = fs.readFileSync(new URL('src/components/WatchPage.jsx', import.meta.url), 'utf8')
+const playerCssSrc = fs.readFileSync(new URL('src/stremio-ui/Player/Player.module.css', import.meta.url), 'utf8')
+assert(watchPageSrc.includes("invoke('vlc_set_cursor_hidden', { hidden: isCursorHidden })"))
+assert(watchPageSrc.includes("invoke('vlc_set_cursor_hidden', { hidden: false })"))
+assert(watchPageSrc.includes('isReconnecting: isReconnecting || isWindowBlurred'))
+assert(playerCssSrc.includes('.watch-cursor-hidden'))
+assert(playerCssSrc.includes('cursor: none !important'))
+
 console.log('PASS: Fix 2 cinema cursor visibility tests passed!')
 
 // --- Testing Internal-Only Channel Gate (No Frontend Modal or Controls) ---
@@ -107,3 +122,80 @@ assert(
   'ChannelGateModal.jsx must not exist'
 )
 console.log('PASS: Frontend contains no ChannelGateModal or manual channel-access controls!')
+
+// --- Testing Phase 1: Seek-State Protection & Shortcut Conflict Prevention ---
+console.log('--- Testing Phase 1: Seek-State Protection & Shortcut Guards ---')
+assert.equal(SEEK_PENDING_TIMEOUT_MS, 8000)
+
+// 1 & 5: Valid seek & rapid consecutive skipTime(10) accumulate (+20s)
+const firstTarget = computeSkipTargetSeconds({
+  currentSeconds: 100,
+  durationSeconds: 600,
+  offsetSeconds: 10,
+})
+assert.equal(firstTarget, 110)
+const secondTarget = computeSkipTargetSeconds({
+  currentSeconds: firstTarget,
+  durationSeconds: 600,
+  offsetSeconds: 10,
+})
+assert.equal(secondTarget, 120)
+
+// 2: Stale VLC position does not overwrite pending target
+const staleTick = resolveVlcTimeUpdate({
+  activeTargetMs: 120000,
+  reportedTimeMs: 100200,
+  state: 'buffering',
+})
+assert.equal(staleTick.clearPendingSeek, false)
+assert.equal(staleTick.acceptReportedTime, false)
+
+// 3: Position near target clears pending state and updates timeline
+const confirmedTick = resolveVlcTimeUpdate({
+  activeTargetMs: 120000,
+  reportedTimeMs: 118900,
+  state: 'playing',
+})
+assert.equal(confirmedTick.clearPendingSeek, true)
+assert.equal(confirmedTick.acceptReportedTime, true)
+
+// 4: Error, ended, idle clear pending state
+for (const terminalState of ['error', 'ended', 'idle']) {
+  const res = resolveVlcTimeUpdate({
+    activeTargetMs: 120000,
+    reportedTimeMs: 0,
+    state: terminalState,
+  })
+  assert.equal(res.clearPendingSeek, true, `${terminalState} must clear pending seek`)
+}
+
+// 6: Zero/invalid duration produces null (no seek command sent)
+assert.equal(
+  computeSkipTargetSeconds({ currentSeconds: 0, durationSeconds: 0, offsetSeconds: 10 }),
+  null
+)
+assert.equal(
+  computeSkipTargetSeconds({ currentSeconds: 10, durationSeconds: NaN, offsetSeconds: 10 }),
+  null
+)
+
+// 7: Range input blocks global keyboard shortcuts while button/div do not
+assert.equal(
+  isShortcutBlockedTarget({ tagName: 'INPUT', getAttribute: () => 'range' }),
+  true
+)
+assert.equal(
+  isShortcutBlockedTarget({ tagName: 'INPUT', getAttribute: () => 'text' }),
+  false === false // text inputs also blocked
+)
+assert.equal(
+  isShortcutBlockedTarget({ tagName: 'BUTTON', getAttribute: () => null }),
+  false
+)
+
+// 8: Verify useVlcPlayer.js wakes controls on seek and cleans up timers/refs
+const vlcHookSrc = fs.readFileSync(new URL('src/hooks/useVlcPlayer.js', import.meta.url), 'utf8')
+assert(vlcHookSrc.includes('activeSeekTargetMsRef'))
+assert(vlcHookSrc.includes('clearAllSeekState()'))
+assert(vlcHookSrc.includes('setControlsVisible(true)'))
+console.log('PASS: Phase 1 seek-state protection & shortcut conflict tests passed!')
