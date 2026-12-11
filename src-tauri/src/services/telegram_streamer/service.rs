@@ -16,9 +16,10 @@ use grammers_client::{Client, SenderPool};
 use tokio::sync::{mpsc, Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
 
-use super::cache::DocumentCache;
+use super::cache::{block_cache_max_bytes, BlockCache, DocumentCache};
 use super::download::{
-    stream_range, BoxFuture, CancelToken, ChunkFetcher, DownloadConfig, GrammersChunkFetcher,
+    stream_range_with_cache, BoxFuture, CancelToken, ChunkFetcher, DownloadConfig,
+    GrammersChunkFetcher,
 };
 use super::error::StreamError;
 use super::extract_forwarded_document_meta;
@@ -31,11 +32,6 @@ use crate::services::storage::{
     load_encrypted_rust_streamer_session, save_encrypted_rust_streamer_session,
 };
 use crate::services::telegram_auth::{PersistedSessionData, TelegramAuthService};
-
-/// Telegram's production data-center IDs.  The streamer warms these in the
-/// background after connecting so the first playback does not pay the
-/// cross-DC authorization-key setup cost.
-const FILE_DC_PREWARM_IDS: [i32; 5] = [1, 2, 3, 4, 5];
 
 /// Explicit lifecycle states for `TelegramStreamerService`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -662,10 +658,17 @@ pub struct TelegramStreamerService {
     next_stream_id: AtomicU64,
     stop_transitions: AtomicU64,
     cache: Arc<std::sync::Mutex<DocumentCache>>,
+    block_cache: Arc<BlockCache>,
     probe_counts: Arc<std::sync::Mutex<HashMap<i32, u64>>>,
     signer: Arc<RwLock<StreamTokenSigner>>,
     active_streams: Arc<std::sync::Mutex<HashMap<u64, CancelToken>>>,
     download_config: DownloadConfig,
+}
+
+impl std::fmt::Debug for TelegramStreamerService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelegramStreamerService").finish()
+    }
 }
 
 impl TelegramStreamerService {
@@ -689,6 +692,7 @@ impl TelegramStreamerService {
                 256,
                 Duration::from_secs(3600),
             ))),
+            block_cache: Arc::new(BlockCache::new(block_cache_max_bytes())),
             probe_counts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             signer: Arc::new(RwLock::new(StreamTokenSigner::new_random())),
             active_streams: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -727,27 +731,10 @@ impl TelegramStreamerService {
     }
 
     /// Non-blocking startup helper for app boot and connect hooks.
+    /// Restores/connects the streamer session only — does not prewarm DCs 1-5 at startup.
     pub fn spawn_warmup(service: Arc<Self>) {
         tokio::spawn(async move {
-            if service.start_if_telegram_connected().await {
-                Self::spawn_file_dc_prewarm(service);
-            }
-        });
-    }
-
-    /// Prepares Telegram's known file data centers without blocking app
-    /// startup or the first UI render.  `prepare_document_dc` remains in the
-    /// delivery path as the authoritative, idempotent safety check for any
-    /// data center not completed here.
-    fn spawn_file_dc_prewarm(service: Arc<Self>) {
-        tokio::spawn(async move {
-            for dc_id in FILE_DC_PREWARM_IDS {
-                if let Err(err) = service.prepare_document_dc(dc_id).await {
-                    log::debug!(
-                        "[rust-streamer] Background DC prewarm skipped (dc_id={dc_id}, reason={err})"
-                    );
-                }
-            }
+            let _ = service.start_if_telegram_connected().await;
         });
     }
 
@@ -956,6 +943,7 @@ impl TelegramStreamerService {
             client.shutdown();
         }
         self.prepared_dcs.write().await.clear();
+        self.block_cache.clear();
 
         if clear_metadata {
             if let Ok(mut cache) = self.cache.lock() {
@@ -1206,12 +1194,14 @@ impl TelegramStreamerService {
             active.insert(stream_id, cancel.clone());
         }
 
-        let receiver = match stream_range(
+        let receiver = match stream_range_with_cache(
             fetcher,
             &meta,
             range,
             self.download_config.clone(),
             cancel.clone(),
+            &account_scope,
+            Some(Arc::clone(&self.block_cache)),
         ) {
             Ok(rx) => rx,
             Err(err) => {
@@ -1835,5 +1825,66 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, StreamError::TransientNetwork(_)));
         let _ = scope;
+    }
+
+    #[tokio::test]
+    async fn startup_warmup_connects_session_without_prewarming_dcs_and_prepares_only_selected_dc() {
+        struct RecordingDcFetcher {
+            prepared: std::sync::Mutex<Vec<i32>>,
+        }
+        impl ChunkFetcher for RecordingDcFetcher {
+            fn fetch_chunk<'a>(
+                &'a self,
+                _dc_id: i32,
+                _location: &'a tl::enums::InputFileLocation,
+                _offset: i64,
+                _limit: i32,
+            ) -> BoxFuture<'a, Result<FetchOutcome, StreamError>> {
+                Box::pin(async { Ok(FetchOutcome::Bytes(vec![1u8; 16])) })
+            }
+            fn copy_auth_to_dc(&self, target_dc: i32) -> BoxFuture<'_, Result<(), StreamError>> {
+                if let Ok(mut g) = self.prepared.lock() {
+                    g.push(target_dc);
+                }
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let fetcher = Arc::new(RecordingDcFetcher {
+            prepared: std::sync::Mutex::new(Vec::new()),
+        });
+        let backend = Arc::new(MockBackend::new(Some(acct("owner:tg_1")), fetcher.clone()));
+        let svc = Arc::new(TelegramStreamerService::with_backend(backend.clone()));
+
+        // 1. Startup warmup connects the session without prewarming DCs 1..5.
+        TelegramStreamerService::spawn_warmup(Arc::clone(&svc));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(svc.is_ready().await);
+        assert!(fetcher.prepared.lock().unwrap().is_empty());
+
+        // 2. Preparing & registering the actual file's DC (DC 5) prepares ONLY DC 5 (idempotently).
+        let scope = svc.active_account_scope().await.unwrap();
+        svc.prepare_document_dc(5).await.unwrap();
+        svc.prepare_document_dc(5).await.unwrap();
+        svc.register_resolved_stream(&scope, sample_meta(701, 64 * 1024))
+            .await
+            .unwrap();
+        assert_eq!(*fetcher.prepared.lock().unwrap(), vec![5]);
+
+        // 3. Selecting a second file on a different DC (DC 2) prepares only DC 2.
+        svc.prepare_document_dc(2).await.unwrap();
+        assert_eq!(*fetcher.prepared.lock().unwrap(), vec![5, 2]);
+
+        // 4. Account switch and disconnect clear prepared DCs so state is not reused.
+        *backend.account.lock().unwrap() = Some(acct("owner:tg_2"));
+        svc.reset_for_account_switch().await;
+        assert!(svc.prepared_dcs.read().await.is_empty());
+        let new_scope = svc.ensure_ready().await.unwrap();
+        assert_eq!(new_scope, "owner:tg_2");
+        svc.prepare_document_dc(5).await.unwrap();
+        assert_eq!(*fetcher.prepared.lock().unwrap(), vec![5, 2, 5]);
+        svc.stop_for_disconnect().await;
+        assert!(svc.prepared_dcs.read().await.is_empty());
+        assert_eq!(svc.block_cache.len(), 0);
     }
 }

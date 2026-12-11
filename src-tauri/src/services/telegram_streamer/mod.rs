@@ -16,9 +16,12 @@ use grammers_client::media::Media;
 use grammers_client::session::types::PeerRef;
 use grammers_client::{tl, Client};
 
+pub use cache::{
+    block_cache_max_bytes, BlockCache, BlockCacheKey, DocumentCache, DEFAULT_BLOCK_CACHE_MAX_BYTES,
+};
 pub use download::{
-    stream_range, BoxFuture, CancelToken, ChunkFetcher, DownloadConfig, FetchOutcome,
-    GrammersChunkFetcher,
+    stream_range, stream_range_with_cache, BoxFuture, CancelToken, ChunkFetcher, DownloadConfig,
+    FetchOutcome, GrammersChunkFetcher,
 };
 pub use error::{classify_invocation_error, classify_rpc_error, StreamError};
 pub use forward_resolve::{

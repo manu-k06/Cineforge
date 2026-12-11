@@ -1,6 +1,6 @@
 [package]
 name = "cineforge"
-version = "1.2.2"
+version = "1.2.3"
 description = "Cineforge Windows Desktop Application"
 authors = ["Cineforge Team"]
 edition = "2024"

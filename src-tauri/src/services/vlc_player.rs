@@ -1615,4 +1615,12 @@ mod tests {
         assert_eq!(resolve_set_paused_action(5, true), VlcPlaybackAction::Noop);
         assert_eq!(resolve_set_paused_action(6, true), VlcPlaybackAction::Noop);
     }
+
+    #[test]
+    fn vlc_playing_state_does_not_require_tokio_runtime() {
+        // Native cineforge-libvlc runs on a plain std::thread without a Tokio reactor;
+        // state transitions must remain pure and panic-free outside Tokio.
+        assert_eq!(state_code_to_str(3), "playing");
+        assert_eq!(resolve_set_paused_action(3, true), VlcPlaybackAction::SetPause(true));
+    }
 }

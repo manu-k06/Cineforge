@@ -11,6 +11,7 @@ use grammers_client::{tl, Client};
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::JoinSet;
 
+use super::cache::{BlockCache, BlockCacheKey};
 use super::error::{classify_invocation_error, StreamError};
 use super::location::{build_document_file_location, ForwardedDocumentMeta};
 use super::range::{
@@ -208,6 +209,19 @@ pub fn stream_range<F: ChunkFetcher + ?Sized>(
     config: DownloadConfig,
     cancel: CancelToken,
 ) -> Result<mpsc::Receiver<Result<Vec<u8>, StreamError>>, StreamError> {
+    stream_range_with_cache(fetcher, meta, range, config, cancel, "", None)
+}
+
+/// Streams the requested `ByteRange` of `meta` using an optional bounded, account-scoped `BlockCache`.
+pub fn stream_range_with_cache<F: ChunkFetcher + ?Sized>(
+    fetcher: Arc<F>,
+    meta: &ForwardedDocumentMeta,
+    range: ByteRange,
+    config: DownloadConfig,
+    cancel: CancelToken,
+    account_scope: &str,
+    block_cache: Option<Arc<BlockCache>>,
+) -> Result<mpsc::Receiver<Result<Vec<u8>, StreamError>>, StreamError> {
     if cancel.is_cancelled() {
         return Err(StreamError::Cancelled);
     }
@@ -221,6 +235,8 @@ pub fn stream_range<F: ChunkFetcher + ?Sized>(
     let active_dc = Arc::new(AtomicI32::new(meta.dc_id));
     let concurrency = config.concurrency.max(1);
     let max_buffered = config.max_buffered_blocks.max(concurrency);
+    let account_scope = account_scope.to_string();
+    let document_id = meta.document_id;
 
     tokio::spawn(async move {
         let mut next_to_spawn = 0usize;
@@ -237,17 +253,52 @@ pub fn stream_range<F: ChunkFetcher + ?Sized>(
 
             // Spawn up to concurrency while respecting total in-flight + buffered memory bound.
             while next_to_spawn < blocks.len()
-                && join_set.len() < concurrency
                 && (join_set.len() + reorder_buffer.len()) < max_buffered
             {
                 let block = blocks[next_to_spawn];
-                next_to_spawn += 1;
 
+                // Serve complete aligned blocks from cache immediately without waiting for network I/O.
+                if let Some(ref cache) = block_cache {
+                    let key = BlockCacheKey {
+                        account_scope: account_scope.clone(),
+                        document_id,
+                        dc_id: active_dc.load(Ordering::Acquire),
+                        aligned_offset: block.aligned_offset,
+                        request_limit: block.request_limit,
+                    };
+                    if let Some(cached_raw) = cache.get(&key) {
+                        if cached_raw.len() >= block.trim_end && block.trim_start <= block.trim_end {
+                            next_to_spawn += 1;
+                            reorder_buffer.insert(
+                                block.index,
+                                cached_raw[block.trim_start..block.trim_end].to_vec(),
+                            );
+                            while let Some(ordered_bytes) = reorder_buffer.remove(&next_to_emit) {
+                                if tx.send(Ok(ordered_bytes)).await.is_err() {
+                                    cancel.cancel();
+                                    join_set.abort_all();
+                                    return;
+                                }
+                                next_to_emit += 1;
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                if join_set.len() >= concurrency {
+                    break;
+                }
+
+                next_to_spawn += 1;
                 let fetcher = Arc::clone(&fetcher);
                 let location = Arc::clone(&location);
                 let active_dc = Arc::clone(&active_dc);
                 let cancel = cancel.clone();
                 let cfg = config.clone();
+                let cache_ctx = block_cache
+                    .as_ref()
+                    .map(|c| (Arc::clone(c), account_scope.clone(), document_id));
 
                 join_set.spawn(async move {
                     let res = fetch_block_with_retries(
@@ -257,6 +308,7 @@ pub fn stream_range<F: ChunkFetcher + ?Sized>(
                         block,
                         &cfg,
                         &cancel,
+                        cache_ctx.as_ref().map(|(c, s, d)| (c.as_ref(), s.as_str(), *d)),
                     )
                     .await;
                     (block.index, res)
@@ -325,6 +377,7 @@ async fn fetch_block_with_retries<F: ChunkFetcher + ?Sized>(
     block: AlignedBlock,
     config: &DownloadConfig,
     cancel: &CancelToken,
+    cache_ctx: Option<(&BlockCache, &str, i64)>,
 ) -> Result<Vec<u8>, StreamError> {
     let mut attempt = 0usize;
     let mut backoff = config.initial_backoff;
@@ -362,7 +415,22 @@ async fn fetch_block_with_retries<F: ChunkFetcher + ?Sized>(
                         block.trim_end
                     )));
                 }
-                return Ok(raw[block.trim_start..block.trim_end].to_vec());
+                let trimmed = raw[block.trim_start..block.trim_end].to_vec();
+                if !cancel.is_cancelled() {
+                    if let Some((cache, scope, doc_id)) = cache_ctx {
+                        cache.insert(
+                            BlockCacheKey {
+                                account_scope: scope.to_string(),
+                                document_id: doc_id,
+                                dc_id,
+                                aligned_offset: block.aligned_offset,
+                                request_limit: block.request_limit,
+                            },
+                            raw,
+                        );
+                    }
+                }
+                return Ok(trimmed);
             }
             Ok(FetchOutcome::CdnRedirect { dc_id }) => {
                 return Err(StreamError::CdnRedirect { dc_id });
@@ -627,5 +695,188 @@ mod tests {
 
         let err = rx.recv().await.unwrap().unwrap_err();
         assert_eq!(err, StreamError::CdnRedirect { dc_id: 203 });
+    }
+
+    struct CountingFetcher {
+        data: Vec<u8>,
+        calls: AtomicUsize,
+        fail: bool,
+        block_until_cancelled: bool,
+        started: Option<Arc<Notify>>,
+    }
+
+    impl ChunkFetcher for CountingFetcher {
+        fn fetch_chunk<'a>(
+            &'a self,
+            _dc_id: i32,
+            _location: &'a tl::enums::InputFileLocation,
+            offset: i64,
+            limit: i32,
+        ) -> BoxFuture<'a, Result<FetchOutcome, StreamError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if let Some(n) = &self.started {
+                    n.notify_one();
+                }
+                if self.block_until_cancelled {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+                if self.fail {
+                    return Err(StreamError::MissingFileReference);
+                }
+                let start = offset as usize;
+                let end = (start + limit as usize).min(self.data.len());
+                Ok(FetchOutcome::Bytes(self.data[start..end].to_vec()))
+            })
+        }
+
+        fn copy_auth_to_dc(&self, _target_dc: i32) -> BoxFuture<'_, Result<(), StreamError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn block_cache_reuses_overlapping_ranges_and_isolates_keys() {
+        let size = 128 * 1024;
+        let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let fetcher = Arc::new(CountingFetcher {
+            data: payload.clone(),
+            calls: AtomicUsize::new(0),
+            fail: false,
+            block_until_cancelled: false,
+            started: None,
+        });
+        let cache = Arc::new(BlockCache::new(4 * 1024 * 1024));
+        let meta = sample_meta(size as u64);
+
+        // 1. Initial range 0..65535 -> 1 fetch (64 KiB block)
+        let mut rx1 = stream_range_with_cache(
+            Arc::clone(&fetcher),
+            &meta,
+            ByteRange { start: 0, end: 65_535 },
+            DownloadConfig::default(),
+            CancelToken::new(),
+            "acct_1",
+            Some(Arc::clone(&cache)),
+        )
+        .unwrap();
+        let out1 = rx1.recv().await.unwrap().unwrap();
+        assert_eq!(out1, payload[0..65_536]);
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
+
+        // 2. Overlapping VLC-style probe 107..65535 -> 0 new fetches (cache hit + exact trim)
+        let mut rx2 = stream_range_with_cache(
+            Arc::clone(&fetcher),
+            &meta,
+            ByteRange {
+                start: 107,
+                end: 65_535,
+            },
+            DownloadConfig::default(),
+            CancelToken::new(),
+            "acct_1",
+            Some(Arc::clone(&cache)),
+        )
+        .unwrap();
+        let out2 = rx2.recv().await.unwrap().unwrap();
+        assert_eq!(out2, payload[107..65_536]);
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
+
+        // 3. Different account, document, or DC ID must miss cache
+        let mut rx_other_acct = stream_range_with_cache(
+            Arc::clone(&fetcher),
+            &meta,
+            ByteRange { start: 0, end: 65_535 },
+            DownloadConfig::default(),
+            CancelToken::new(),
+            "acct_2",
+            Some(Arc::clone(&cache)),
+        )
+        .unwrap();
+        let _ = rx_other_acct.recv().await.unwrap().unwrap();
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
+
+        let mut other_doc = meta.clone();
+        other_doc.document_id = 999_999;
+        let mut rx_other_doc = stream_range_with_cache(
+            Arc::clone(&fetcher),
+            &other_doc,
+            ByteRange { start: 0, end: 65_535 },
+            DownloadConfig::default(),
+            CancelToken::new(),
+            "acct_1",
+            Some(Arc::clone(&cache)),
+        )
+        .unwrap();
+        let _ = rx_other_doc.recv().await.unwrap().unwrap();
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 3);
+
+        let mut other_dc = meta.clone();
+        other_dc.dc_id = 5;
+        let mut rx_other_dc = stream_range_with_cache(
+            Arc::clone(&fetcher),
+            &other_dc,
+            ByteRange { start: 0, end: 65_535 },
+            DownloadConfig::default(),
+            CancelToken::new(),
+            "acct_1",
+            Some(Arc::clone(&cache)),
+        )
+        .unwrap();
+        let _ = rx_other_dc.recv().await.unwrap().unwrap();
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn failed_and_cancelled_fetches_do_not_populate_block_cache() {
+        let size = 64 * 1024;
+        let cache = Arc::new(BlockCache::new(1024 * 1024));
+        let meta = sample_meta(size as u64);
+
+        // Failed fetch is not cached
+        let failing_fetcher = Arc::new(CountingFetcher {
+            data: vec![7u8; size],
+            calls: AtomicUsize::new(0),
+            fail: true,
+            block_until_cancelled: false,
+            started: None,
+        });
+        let mut rx_fail = stream_range_with_cache(
+            failing_fetcher,
+            &meta,
+            ByteRange { start: 0, end: 1023 },
+            DownloadConfig::default(),
+            CancelToken::new(),
+            "acct_1",
+            Some(Arc::clone(&cache)),
+        )
+        .unwrap();
+        assert!(rx_fail.recv().await.unwrap().is_err());
+        assert_eq!(cache.len(), 0);
+
+        // Cancelled fetch is not cached
+        let notify = Arc::new(Notify::new());
+        let slow_fetcher = Arc::new(CountingFetcher {
+            data: vec![7u8; size],
+            calls: AtomicUsize::new(0),
+            fail: false,
+            block_until_cancelled: true,
+            started: Some(Arc::clone(&notify)),
+        });
+        let cancel = CancelToken::new();
+        let mut rx_cancel = stream_range_with_cache(
+            slow_fetcher,
+            &meta,
+            ByteRange { start: 0, end: 1023 },
+            DownloadConfig::default(),
+            cancel.clone(),
+            "acct_1",
+            Some(Arc::clone(&cache)),
+        )
+        .unwrap();
+        notify.notified().await;
+        cancel.cancel();
+        let _ = rx_cancel.recv().await;
+        assert_eq!(cache.len(), 0);
     }
 }
