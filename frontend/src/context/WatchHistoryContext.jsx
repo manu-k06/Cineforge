@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState, useMemo, useRef } from 'react'
+import React, { createContext, useContext, useEffect, useState, useMemo, useRef, useCallback } from 'react'
 import { useAuth } from './AuthContext'
 import {
   getWatchHistoryApi,
@@ -10,6 +10,9 @@ import {
   deleteWatchlistApi,
   migrateLocalLibraryApi,
 } from '../services/api'
+import { isEphemeralStreamUrl } from '../utils/streamUrl'
+
+export { isEphemeralStreamUrl }
 
 const LEGACY_STORAGE_KEYS = {
   HISTORY: 'cineforge_watch_history_v1',
@@ -22,19 +25,6 @@ function getStorageKeys(userId) {
     HISTORY: `${prefix}_history_v2`,
     WATCHLIST: `${prefix}_watchlist_v2`,
   }
-}
-
-export function isEphemeralStreamUrl(url) {
-  if (!url || typeof url !== 'string') return false
-  const lower = url.toLowerCase()
-  return (
-    lower.includes('trycloudflare.com') ||
-    lower.includes('loca.lt') ||
-    lower.includes('ngrok') ||
-    lower.includes('pinggy') ||
-    lower.includes('serveo') ||
-    lower.includes('.tunnel.')
-  )
 }
 
 export function sanitizeHistoryItem(item) {
@@ -228,7 +218,7 @@ export function WatchHistoryProvider({ children }) {
   }, [profileKey, currentUserId, keys.HISTORY, keys.WATCHLIST])
 
   // Record / Upsert Playback Progress
-  const updateProgress = (item) => {
+  const updateProgress = useCallback((item) => {
     if (!item || !item.title) return
 
     const title = item.title
@@ -266,39 +256,39 @@ export function WatchHistoryProvider({ children }) {
     saveWatchProgressApi(profileKey, updatedRecord).catch((e) =>
       console.warn('Failed to save progress to local SQLite:', e)
     )
-  }
+  }, [profileKey])
 
   // Remove single title from Watch History
-  const removeFromHistory = (title) => {
+  const removeFromHistory = useCallback((title) => {
     if (!title) return
     setWatchHistory((prev) => prev.filter((p) => p.title.toLowerCase() !== title.toLowerCase()))
 
     deleteWatchHistoryApi(profileKey, title).catch((e) =>
       console.warn('Failed to delete history from local SQLite:', e)
     )
-  }
+  }, [profileKey])
 
   // Clear entire history
-  const clearHistory = () => {
+  const clearHistory = useCallback(() => {
     setWatchHistory([])
     saveLocal(keys.HISTORY, [])
     clearWatchHistoryApi(profileKey).catch((e) =>
       console.warn('Failed to clear history in local SQLite:', e)
     )
-  }
+  }, [keys.HISTORY, profileKey])
 
   // Check if title is in watchlist
-  const isInWatchlist = (title) => {
+  const isInWatchlist = useCallback((title) => {
     if (!title) return false
     return watchlist.some((item) => item.title.toLowerCase() === title.toLowerCase())
-  }
+  }, [watchlist])
 
   // 1-Click Toggle for Watchlist
-  const toggleWatchlist = (movie) => {
+  const toggleWatchlist = useCallback((movie) => {
     if (!movie || !movie.title) return
 
     const title = movie.title
-    const exists = isInWatchlist(title)
+    const exists = watchlist.some((item) => item.title.toLowerCase() === title.toLowerCase())
 
     if (exists) {
       // Remove
@@ -324,15 +314,15 @@ export function WatchHistoryProvider({ children }) {
         console.warn('Failed to add to local SQLite watchlist:', e)
       )
     }
-  }
+  }, [watchlist, profileKey])
 
-  const removeFromWatchlist = (title) => {
+  const removeFromWatchlist = useCallback((title) => {
     if (!title) return
     setWatchlist((prev) => prev.filter((item) => item.title.toLowerCase() !== title.toLowerCase()))
     deleteWatchlistApi(profileKey, title).catch((e) =>
       console.warn('Failed to delete from local SQLite watchlist:', e)
     )
-  }
+  }, [profileKey])
 
   // Filter for Continue Watching Rail:
   // Requires at least 15s watched, not finished, and duration < 90%
@@ -348,17 +338,30 @@ export function WatchHistoryProvider({ children }) {
     })
   }, [watchHistory])
 
-  const value = {
-    watchHistory,
-    continueWatchingList,
-    watchlist,
-    updateProgress,
-    removeFromHistory,
-    clearHistory,
-    toggleWatchlist,
-    isInWatchlist,
-    removeFromWatchlist,
-  }
+  const value = useMemo(
+    () => ({
+      watchHistory,
+      continueWatchingList,
+      watchlist,
+      updateProgress,
+      removeFromHistory,
+      clearHistory,
+      toggleWatchlist,
+      isInWatchlist,
+      removeFromWatchlist,
+    }),
+    [
+      watchHistory,
+      continueWatchingList,
+      watchlist,
+      updateProgress,
+      removeFromHistory,
+      clearHistory,
+      toggleWatchlist,
+      isInWatchlist,
+      removeFromWatchlist,
+    ]
+  )
 
   return (
     <WatchHistoryContext.Provider value={value}>

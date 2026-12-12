@@ -19,6 +19,7 @@ import {
   PLAYBACK_INTENT_TIMEOUT_MS,
   resolveVlcPlayingState,
 } from './src/utils/playbackState.js'
+import { buildDownloadUrl, isEphemeralStreamUrl } from './src/utils/streamUrl.js'
 
 console.log('--- Testing Fix 1: Clean WatchPage Exit & Flow Restart on Telegram Reconnect ---')
 
@@ -32,6 +33,13 @@ assert.equal(didTelegramSessionInvalidate(connectedA, connectedB), true)
 assert.equal(didTelegramSessionInvalidate(connectedA, connectedA), false)
 assert.equal(didTelegramSessionReconnect(disconnected, connectedA), true)
 assert.equal(didTelegramSessionReconnect(connectedA, connectedA), false)
+// A first status read is a baseline, never a reconnect.
+assert.equal(didTelegramSessionReconnect(null, connectedA), false)
+assert.equal(didTelegramSessionReconnect(undefined, connectedA), false)
+// A missing account id must not look like an account switch.
+const connectedNoId = extractTelegramSessionSnapshot({ connected: true })
+assert.equal(connectedNoId.accountKey, null)
+assert.equal(didTelegramSessionInvalidate(connectedA, connectedNoId), false)
 
 // 2. Clean reset returns to Home/Browse with zero old URLs, tokens, candidates, or progress
 const resetState = createCleanWatchResetState()
@@ -286,3 +294,114 @@ assert(detailsSrc.includes('setUsePosterFallback(true)'))
 assert(detailsSrc.includes("document.addEventListener('visibilitychange', handleResumeArtwork)"))
 assert(!detailsSrc.includes('[resume_diag'))
 console.log('PASS: App resume lifecycle & Details artwork recovery tests passed!')
+
+// --- Testing Telegram Session Monitor Stability (no false auto-back) ---
+console.log('--- Testing Telegram Session Monitor Stability ---')
+// Baseline starts unknown, so the first connected status is not treated as a reconnect.
+assert(appSrc.includes('const telegramSessionRef = useRef(null)'))
+assert(!appSrc.includes('didTelegramSessionReconnect(prevSnapshot, nextSnapshot)'))
+// Disconnects/account switches are confirmed against a fresh read before resetting playback.
+assert(appSrc.includes('confirmInvalidationThenReset'))
+assert(appSrc.includes('didTelegramSessionInvalidate(expectedPrev, recheckSnapshot)'))
+assert(appSrc.includes('if (invalidated && watchSessionActiveRef.current)'))
+console.log('PASS: Telegram session monitor stability tests passed!')
+
+// --- Testing Watch Progress Save Stability (no render loop after 15s) ---
+console.log('--- Testing Watch Progress Save Stability ---')
+const historyCtxSrc = fs.readFileSync(
+  new URL('src/context/WatchHistoryContext.jsx', import.meta.url),
+  'utf8'
+)
+// Context callbacks must be stable so consumers are not invalidated on every render.
+assert(historyCtxSrc.includes('const updateProgress = useCallback('))
+assert(historyCtxSrc.includes('const isInWatchlist = useCallback('))
+assert(historyCtxSrc.includes('const toggleWatchlist = useCallback('))
+// Context value must be memoized.
+assert(historyCtxSrc.includes('const value = useMemo('))
+// The unmount-only save must read from a ref and must not depend on updateProgress.
+assert(watchPageSrc.includes('const progressSnapshotRef = useRef(null)'))
+assert(watchPageSrc.includes('progressSnapshotRef.current = { meta, candidate, delivery, tmdbData, updateProgress }'))
+const unmountSaveMatch = watchPageSrc.match(
+  /\/\/ Sync on unmount[\s\S]*?progressSnapshotRef\.current[\s\S]*?\}, \[\]\)/
+)
+assert(unmountSaveMatch, 'WatchPage unmount save effect must have an empty dependency array')
+assert(
+  !/Sync on unmount[\s\S]{0,400}\]\s*,\s*\[[^\]]*updateProgress[^\]]*\]\s*\)/.test(watchPageSrc),
+  'WatchPage unmount save must not depend on updateProgress'
+)
+console.log('PASS: Watch progress save stability tests passed!')
+
+// --- Testing Stale Resume URL Detection ---
+console.log('--- Testing Stale Resume URL Detection ---')
+// Local Rust stream URLs are signed per-launch and must never be reused after restart.
+assert.equal(
+  isEphemeralStreamUrl('http://127.0.0.1:49791/api/stream/rust/42?hash=abc'),
+  true
+)
+assert.equal(
+  isEphemeralStreamUrl('http://localhost:49791/api/stream/rust/42?hash=abc'),
+  true
+)
+// Relative local stream URLs are ephemeral too.
+assert.equal(isEphemeralStreamUrl('/api/stream/rust/42?hash=abc'), true)
+// Rotating tunnels remain ephemeral.
+assert.equal(
+  isEphemeralStreamUrl('https://foo.trycloudflare.com/api/stream/rust/42'),
+  true
+)
+// Non-stream loopback endpoints and real remote URLs are still reusable.
+assert.equal(isEphemeralStreamUrl('http://127.0.0.1:49791/health'), false)
+assert.equal(isEphemeralStreamUrl('https://cdn.example.com/movie.mp4'), false)
+assert.equal(isEphemeralStreamUrl(''), false)
+assert.equal(isEphemeralStreamUrl(null), false)
+// Resume must not prefer a stale URL over re-delivery.
+assert(appSrc.includes('const hasReusableStreamUrl'))
+assert(appSrc.includes('Boolean(item.stream_url) && !isEphemeralStreamUrl(item.stream_url)'))
+// Download flag must preserve existing query params and start a new query safely.
+assert.equal(buildDownloadUrl(''), '')
+assert.equal(buildDownloadUrl('http://127.0.0.1:1/api/stream/1'), 'http://127.0.0.1:1/api/stream/1?d=true')
+const dlWithQuery = buildDownloadUrl('http://127.0.0.1:1/api/stream/1?hash=abc')
+assert.equal(new URL(dlWithQuery).searchParams.get('hash'), 'abc')
+assert.equal(new URL(dlWithQuery).searchParams.get('d'), 'true')
+console.log('PASS: Stale resume URL detection tests passed!')
+
+// --- Testing Route / Deep-Link Effect Split ---
+console.log('--- Testing Route / Deep-Link Effect Split ---')
+assert(appSrc.includes('const lastResolvedSlugRef = useRef(null)'))
+assert(appSrc.includes('lastResolvedSlugRef.current = slug'))
+assert(appSrc.includes('if (lastResolvedSlugRef.current === slug) return'))
+// The pathname-only view effect must stay reactive to pathname alone; adding
+// watch state there would re-run `setCurrentView('browse')` during playback.
+const viewEffectStart = appSrc.indexOf('// Synchronize browser URL route changes')
+const viewEffectEnd = appSrc.indexOf('}, [location.pathname])', viewEffectStart)
+assert(viewEffectStart >= 0 && viewEffectEnd > viewEffectStart, 'View sync effect must exist')
+const viewEffect = appSrc.slice(viewEffectStart, viewEffectEnd)
+assert(!viewEffect.includes('resolveAndStreamSlug'))
+assert(viewEffect.includes("setCurrentView('browse')")) // browse branch stays here
+// Deep-link resolution must live in its own guarded effect.
+const resolveEffectStart = appSrc.indexOf('// Resolve `/stream/:slug` deep links')
+assert(resolveEffectStart >= 0, 'Deep-link resolve effect must exist')
+const resolveEffectEnd = appSrc.indexOf(
+  '[location.pathname, watchHistory, activeDelivery, activeCandidate, activeMovieGroup]',
+  resolveEffectStart
+)
+assert(resolveEffectEnd > resolveEffectStart, 'Deep-link resolve effect must declare its dependencies')
+const resolveEffect = appSrc.slice(resolveEffectStart, resolveEffectEnd)
+assert(resolveEffect.includes('resolveAndStreamSlug(slug)'))
+assert(!resolveEffect.includes("setCurrentView('browse')"))
+console.log('PASS: Route/deep-link effect split tests passed!')
+
+// --- Testing External Subtitle Disables Embedded Track ---
+console.log('--- Testing External Subtitle Disables Embedded Track ---')
+// Local upload, external-track click, and the VTT loader must all disable VLC's
+// embedded subtitle track, otherwise two subtitle streams render simultaneously.
+assert(watchPageSrc.includes('selectSubtitleTrack(-1)'))
+assert(
+  (watchPageSrc.match(/selectSubtitleTrack\(-1\)/g) || []).length >= 3,
+  'Every external subtitle entry point must disable the embedded track'
+)
+const localUploadMatch = watchPageSrc.match(/handleSubtitleFileSelect[\s\S]*?selectSubtitleTrack\(-1\)/)
+assert(localUploadMatch, 'Local subtitle upload must disable embedded subtitles')
+const vttLoaderMatch = watchPageSrc.match(/const ext = activeSubtitleTrack[\s\S]*?selectSubtitleTrack\(-1\)/)
+assert(vttLoaderMatch, 'Remote VTT loader must disable embedded subtitles')
+console.log('PASS: External subtitle disables embedded track tests passed!')

@@ -27,6 +27,7 @@ import WindowControls from './components/WindowControls'
 import { Bookmark, History, ArrowLeft, Loader2, AlertCircle } from 'lucide-react'
 import { useAuth } from './context/AuthContext'
 import { useWatchHistory } from './context/WatchHistoryContext'
+import { isEphemeralStreamUrl } from './utils/streamUrl'
 import {
   searchMovies,
   searchTvShow,
@@ -53,7 +54,6 @@ import {
 } from './utils/helpers'
 import {
   didTelegramSessionInvalidate,
-  didTelegramSessionReconnect,
   extractTelegramSessionSnapshot,
   isCurrentPlaybackGeneration,
 } from './utils/streamReconnect'
@@ -227,13 +227,14 @@ export default function App() {
   // Preparing / Delivery state (in-window player artwork loading)
   const [isPreparingStream, setIsPreparingStream] = useState(false)
   const deliverySeqRef = useRef(0)
-  const telegramSessionRef = useRef({ connected: false, accountKey: null })
+  const telegramSessionRef = useRef(null)
 
   // Direct Stream Routing state (/stream/:slug)
   const [isResolvingStream, setIsResolvingStream] = useState(false)
   const [resolvingError, setResolvingError] = useState(null)
   const [resolvingQuery, setResolvingQuery] = useState('')
   const resolvingSlugRef = useRef(null)
+  const lastResolvedSlugRef = useRef(null)
 
   // Search state
   const [searchQuery, setSearchQuery] = useState('')
@@ -379,14 +380,6 @@ export default function App() {
       }
 
       setCurrentView('watch')
-
-      // Check if current active delivery matches this slug
-      const currentActiveTitle = activeMovieGroup?.title || activeCandidate?.title || activeDelivery?.candidate_title || ''
-      const currentSlug = titleToSlug(currentActiveTitle)
-
-      if (!activeDelivery || currentSlug !== slug) {
-        resolveAndStreamSlug(slug)
-      }
     } else if (path === '/login') {
       openAuthModal('signin')
     } else if (path === '/signup') {
@@ -429,6 +422,32 @@ export default function App() {
       }
     }
   }, [location.pathname])
+
+  // Resolve `/stream/:slug` deep links once per navigation. Kept separate from the
+  // route/view effect above so re-checks never force the browse view while a
+  // stream is playing.
+  useEffect(() => {
+    const path = location.pathname.toLowerCase()
+    if (!path.startsWith('/stream/')) {
+      lastResolvedSlugRef.current = null
+      return
+    }
+
+    const slug = path.replace('/stream/', '').replace(/\/$/, '')
+    if (!slug) return
+
+    const currentActiveTitle =
+      activeMovieGroup?.title || activeCandidate?.title || activeDelivery?.candidate_title || ''
+    if (activeDelivery && titleToSlug(currentActiveTitle) === slug) {
+      return
+    }
+    // Never resolve the same slug twice in a row; the in-flight delivery or a
+    // matching active delivery owns it from here.
+    if (lastResolvedSlugRef.current === slug) return
+
+    lastResolvedSlugRef.current = slug
+    resolveAndStreamSlug(slug)
+  }, [location.pathname, watchHistory, activeDelivery, activeCandidate, activeMovieGroup])
 
   // Handle activeTab changes (Home, Movies, Shows, Explore, Featured)
   useEffect(() => {
@@ -834,7 +853,12 @@ export default function App() {
     setDetailsFilesWarning(null)
     setTvStepState(null)
 
-    if (item.stream_url) {
+    // A persisted local/tunnel stream URL is likely dead after a restart. Prefer
+    // re-delivering from start_payload instead of opening a stale signed URL.
+    const hasReusableStreamUrl =
+      Boolean(item.stream_url) && !isEphemeralStreamUrl(item.stream_url)
+
+    if (hasReusableStreamUrl) {
       let resolvedStreamUrl = item.stream_url
       try {
         const apiBase = await resolveApiBase()
@@ -1073,10 +1097,41 @@ export default function App() {
     currentView === 'watch' || Boolean(activeDelivery) || isPreparingStream
   resetWatchRef.current = resetWatchToHomeOnTelegramChange
 
-  // Monitor Telegram disconnect / account-switch / reconnect events to exit WatchPage cleanly
+  // Monitor Telegram disconnect / account-switch events to exit WatchPage cleanly.
+  // A first status read is only a baseline; transient or racing status reads (owner
+  // sync, focus refresh) must never tear down an otherwise healthy stream.
   useEffect(() => {
     let disposed = false
     let lastStatusCheckAt = 0
+    let invalidationCheckInFlight = false
+
+    const confirmInvalidationThenReset = async (expectedPrev) => {
+      if (invalidationCheckInFlight) return
+      invalidationCheckInFlight = true
+      try {
+        // Give lists/owner-sync a moment to settle, then confirm against a fresh read.
+        await new Promise((resolve) => setTimeout(resolve, 900))
+        if (disposed) return
+
+        let recheckPayload
+        try {
+          recheckPayload = await getTelegramAuthStatus()
+        } catch {
+          // Cannot confirm right now: keep playback alive; LibVLC will surface real failures.
+          return
+        }
+        if (disposed) return
+
+        const recheckSnapshot = extractTelegramSessionSnapshot(recheckPayload)
+        telegramSessionRef.current = recheckSnapshot
+        if (!watchSessionActiveRef.current) return
+        if (didTelegramSessionInvalidate(expectedPrev, recheckSnapshot)) {
+          resetWatchRef.current()
+        }
+      } finally {
+        invalidationCheckInFlight = false
+      }
+    }
 
     const syncTelegramSession = async (overrideStatus = null, { fromFocus = false } = {}) => {
       let statusPayload = overrideStatus
@@ -1098,12 +1153,10 @@ export default function App() {
       const prevSnapshot = telegramSessionRef.current
       telegramSessionRef.current = nextSnapshot
 
-      const sessionChanged =
-        didTelegramSessionInvalidate(prevSnapshot, nextSnapshot) ||
-        didTelegramSessionReconnect(prevSnapshot, nextSnapshot)
+      const invalidated = didTelegramSessionInvalidate(prevSnapshot, nextSnapshot)
 
-      if (sessionChanged && watchSessionActiveRef.current) {
-        resetWatchRef.current()
+      if (invalidated && watchSessionActiveRef.current) {
+        confirmInvalidationThenReset(prevSnapshot)
       }
     }
 

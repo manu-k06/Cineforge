@@ -12,8 +12,13 @@ export const TELEGRAM_RECONNECTED_NOTICE =
  */
 export function extractTelegramSessionSnapshot(status) {
   const connected = Boolean(status?.connected)
+  // Never fabricate an account key: a missing id must not look like an account switch.
   const accountKey = connected
-    ? String(status?.active_account_id || status?.user?.id || 'connected')
+    ? (status?.active_account_id != null
+        ? String(status.active_account_id)
+        : status?.user?.id != null
+          ? String(status.user.id)
+          : null)
     : null
   return { connected, accountKey }
 }
@@ -34,9 +39,12 @@ export function didTelegramSessionInvalidate(prevSnapshot, nextSnapshot) {
 
 /**
  * Detects whether Telegram transitioned from disconnected -> connected.
+ * Requires a previously observed snapshot; the first status read is a baseline,
+ * not a reconnect, and must never tear down an active playback session.
  */
 export function didTelegramSessionReconnect(prevSnapshot, nextSnapshot) {
-  return Boolean(!prevSnapshot?.connected && nextSnapshot?.connected)
+  if (!prevSnapshot) return false
+  return Boolean(!prevSnapshot.connected && nextSnapshot?.connected)
 }
 
 /**

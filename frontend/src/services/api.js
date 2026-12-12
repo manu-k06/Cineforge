@@ -29,11 +29,14 @@ export async function resolveApiBase(forceRefresh = false) {
     return API_BASE
   }
 
-  if (_resolvePromise && !forceRefresh) {
+  // Share the in-flight resolution even for a forced refresh: it is already
+  // fresh, and reusing it prevents concurrent callers from clobbering each
+  // other's promise state.
+  if (_resolvePromise) {
     return _resolvePromise
   }
 
-  _resolvePromise = (async () => {
+  const resolvePromise = (async () => {
     // 1. Desktop Mode (Tauri): Exclusively resolve and verify the local Rust Axum backend
     if (isDesktopApp()) {
       try {
@@ -99,10 +102,16 @@ export async function resolveApiBase(forceRefresh = false) {
     return API_BASE
   })()
 
+  _resolvePromise = resolvePromise
+
   try {
-    return await _resolvePromise
+    return await resolvePromise
   } finally {
-    _resolvePromise = null
+    // Only the owner may clear the slot, so a stale caller cannot discard a
+    // newer resolution that was started in the meantime.
+    if (_resolvePromise === resolvePromise) {
+      _resolvePromise = null
+    }
   }
 }
 

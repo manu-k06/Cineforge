@@ -27,6 +27,7 @@ import {
 } from 'lucide-react'
 import { formatBytes, parseMovieMetadata } from '../utils/helpers'
 import { shouldHideWatchCursor } from '../utils/cinemaCursor'
+import { buildDownloadUrl } from '../utils/streamUrl'
 import { getTitleDetailsMetadata, getSubtitleTracks, getTrendingMovies } from '../services/api'
 import { useWatchHistory } from '../context/WatchHistoryContext'
 
@@ -72,6 +73,7 @@ export default function WatchPage({
   const playerContainerRef = useRef(null)
   const lastSyncTimeRef = useRef(0)
   const castCarouselRef = useRef(null)
+  const progressSnapshotRef = useRef(null)
 
   const scrollCast = (direction) => {
     if (castCarouselRef.current) {
@@ -213,9 +215,19 @@ export default function WatchPage({
     }
   }, [currentTime, isPlaying, duration, meta.cleanTitle, candidate, delivery, tmdbData, updateProgress])
 
-  // Sync on unmount if watched past 15s
+  // Keep the latest save payload available to the unmount-only effect below.
+  // This effect has no dependency array on purpose: it only stores values in a ref.
+  useEffect(() => {
+    progressSnapshotRef.current = { meta, candidate, delivery, tmdbData, updateProgress }
+  })
+
+  // Sync on unmount if watched past 15s. Reads the latest values from a ref so the
+  // cleanup runs exactly once on real unmount, not on every render/dependency change.
   useEffect(() => {
     return () => {
+      const snapshot = progressSnapshotRef.current
+      if (!snapshot) return
+      const { meta, candidate, delivery, tmdbData, updateProgress } = snapshot
       const cur = currentTimeRef.current
       const dur = durationRef.current
       if (cur >= 15) {
@@ -239,7 +251,7 @@ export default function WatchPage({
         })
       }
     }
-  }, [meta.cleanTitle, candidate, delivery, tmdbData, updateProgress])
+  }, [])
 
   const loadMovieMetadata = useCallback(() => {
     setMetadataError(false)
@@ -372,6 +384,9 @@ export default function WatchPage({
       }
       setLocalSubtitles((prev) => [localTrack, ...prev])
       setSelectedVlcSubId(-1)
+      // Turn off any embedded VLC track so external and embedded subtitles
+      // never render at the same time.
+      selectSubtitleTrack(-1)
       setSelectedTrackId(trackId)
       await loadExternalSubtitle(parsed.text, parsed.ext)
     } catch {
@@ -410,6 +425,8 @@ export default function WatchPage({
       .then((vttText) => {
         if (!isMounted) return
         const ext = activeSubtitleTrack.vtt_url.toLowerCase().includes('.srt') ? 'srt' : 'vtt'
+        // Disable the embedded track before attaching the external one.
+        selectSubtitleTrack(-1)
         return loadExternalSubtitle(vttText, ext)
       })
       .catch((err) => {
@@ -422,7 +439,7 @@ export default function WatchPage({
     return () => {
       isMounted = false
     }
-  }, [activeSubtitleTrack?.vtt_url, loadExternalSubtitle])
+  }, [activeSubtitleTrack?.vtt_url, loadExternalSubtitle, selectSubtitleTrack])
 
   const synopsis = tmdbData?.overview || ''
   const directors = tmdbData?.directors?.length > 0 ? tmdbData.directors.join(', ') : ''
@@ -443,7 +460,8 @@ export default function WatchPage({
         }))
       : []
 
-  const effectiveDownloadUrl = delivery?.download_url || (delivery?.stream_url ? `${delivery.stream_url}&d=true` : '')
+  const effectiveDownloadUrl =
+    delivery?.download_url || buildDownloadUrl(delivery?.stream_url)
 
   const formatTime = (secs) => {
     if (isNaN(secs) || secs < 0) return '00:00'
@@ -819,6 +837,9 @@ export default function WatchPage({
                     onClick={() => {
                       setSubtitleUploadError(null)
                       setSelectedVlcSubId(-1)
+                      // Explicitly disable the embedded VLC track; updating React
+                      // state alone leaves the native subtitle visible underneath.
+                      selectSubtitleTrack(-1)
                       setSelectedTrackId(track.id)
                       if (track.content) {
                         loadExternalSubtitle(track.content, track.ext || 'srt').catch(() => {
