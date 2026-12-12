@@ -373,6 +373,9 @@ pub struct MtprotoTelegramBackend {
     auth_state: Arc<RwLock<MtprotoAuthState>>,
     runner_task: Arc<RwLock<Option<tokio::task::JoinHandle<()>>>>,
     pending_login: Arc<RwLock<Option<PendingLoginContext>>>,
+    /// Throttles opportunistic session restores in `get_status`, keyed by
+    /// `owner|account`, so a poll cannot trigger a Telegram connection each time.
+    restore_attempt: Arc<tokio::sync::Mutex<Option<(String, std::time::Instant)>>>,
 }
 
 fn get_cached_personal_bot() -> Option<crate::models::provisioning::PersonalBotInfo> {
@@ -410,6 +413,7 @@ impl MtprotoTelegramBackend {
             auth_state: Arc::new(RwLock::new(MtprotoAuthState::Disconnected)),
             runner_task: Arc::new(RwLock::new(None)),
             pending_login: Arc::new(RwLock::new(None)),
+            restore_attempt: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -556,42 +560,68 @@ impl MtprotoTelegramBackend {
                 if let Some(acc_id) = active_id_opt {
                     let has_file = storage::get_account_session_file_path(&owner, &acc_id).exists();
                     if has_file && self.config_result.is_ok() {
-                        storage::set_active_storage_scope(Some(&owner), Some(&acc_id));
-                        if let Ok(client) = self.get_or_create_client().await {
-                            if let Ok(true) = client.is_authorized().await {
-                                if let Ok(me) = client.get_me().await {
-                                    let user_info = TelegramUserInfo {
-                                        id: me.id().bare_id().unwrap_or(0),
-                                        first_name: me.first_name().unwrap_or("User").to_string(),
-                                        last_name: me.last_name().map(|s| s.to_string()),
-                                        username: me.username().map(|s| s.to_string()),
-                                        phone: me.phone().map(|s| s.to_string()),
-                                        is_premium: false,
-                                    };
+                        // Restoring a saved session requires live Telegram I/O. Poll
+                        // throttling keeps `GET /status` cheap and prevents a failed
+                        // restore from reconnecting on every frontend poll.
+                        const RESTORE_RETRY: std::time::Duration =
+                            std::time::Duration::from_secs(30);
+                        let restore_key = format!("{owner}|{acc_id}");
+                        let should_attempt = match self.restore_attempt.try_lock() {
+                            Ok(mut gate) => {
+                                let fresh = gate
+                                    .as_ref()
+                                    .map(|(key, at)| {
+                                        key != &restore_key || at.elapsed() >= RESTORE_RETRY
+                                    })
+                                    .unwrap_or(true);
+                                if fresh {
+                                    *gate = Some((restore_key, std::time::Instant::now()));
+                                }
+                                fresh
+                            }
+                            // Another poll is already restoring: report the cached
+                            // state instead of queueing more network work.
+                            Err(_) => false,
+                        };
 
-                                    let mut reg = load_or_init_registry(&owner);
-                                    if let Some(rec) = reg.accounts.iter_mut().find(|a| a.account_id == acc_id) {
-                                        rec.telegram_user_id = user_info.id;
-                                        rec.display_name = format_display_name(&user_info);
-                                        rec.username = user_info.username.clone();
-                                        rec.phone_label = mask_phone_label(user_info.phone.as_deref());
-                                        rec.connected = true;
-                                        rec.last_used_at = now_timestamp_label();
-                                        save_registry(&owner, &reg);
+                        if should_attempt {
+                            storage::set_active_storage_scope(Some(&owner), Some(&acc_id));
+                            if let Ok(client) = self.get_or_create_client().await {
+                                if let Ok(true) = client.is_authorized().await {
+                                    if let Ok(me) = client.get_me().await {
+                                        let user_info = TelegramUserInfo {
+                                            id: me.id().bare_id().unwrap_or(0),
+                                            first_name: me.first_name().unwrap_or("User").to_string(),
+                                            last_name: me.last_name().map(|s| s.to_string()),
+                                            username: me.username().map(|s| s.to_string()),
+                                            phone: me.phone().map(|s| s.to_string()),
+                                            is_premium: false,
+                                        };
+
+                                        let mut reg = load_or_init_registry(&owner);
+                                        if let Some(rec) = reg.accounts.iter_mut().find(|a| a.account_id == acc_id) {
+                                            rec.telegram_user_id = user_info.id;
+                                            rec.display_name = format_display_name(&user_info);
+                                            rec.username = user_info.username.clone();
+                                            rec.phone_label = mask_phone_label(user_info.phone.as_deref());
+                                            rec.connected = true;
+                                            rec.last_used_at = now_timestamp_label();
+                                            save_registry(&owner, &reg);
+                                        }
+
+                                        *self.auth_state.write().await = MtprotoAuthState::Connected {
+                                            account_id: acc_id.clone(),
+                                            user: user_info.clone(),
+                                        };
+
+                                        return Ok(TelegramAuthStatusResponse {
+                                            connected: true,
+                                            status: "connected".to_string(),
+                                            user: Some(user_info),
+                                            personal_bot: get_cached_personal_bot(),
+                                            active_account_id: Some(acc_id),
+                                        });
                                     }
-
-                                    *self.auth_state.write().await = MtprotoAuthState::Connected {
-                                        account_id: acc_id.clone(),
-                                        user: user_info.clone(),
-                                    };
-
-                                    return Ok(TelegramAuthStatusResponse {
-                                        connected: true,
-                                        status: "connected".to_string(),
-                                        user: Some(user_info),
-                                        personal_bot: get_cached_personal_bot(),
-                                        active_account_id: Some(acc_id),
-                                    });
                                 }
                             }
                         }

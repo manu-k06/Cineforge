@@ -1,5 +1,5 @@
 use axum::{
-    http::{HeaderValue, Method},
+    http::{header, HeaderValue, Method},
     routing::get,
     Json, Router,
 };
@@ -66,6 +66,13 @@ fn build_restricted_cors() -> CorsLayer {
         .allow_origin(allowed_origins)
         .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
         .allow_headers(tower_http::cors::Any)
+        .expose_headers([
+            header::CONTENT_RANGE,
+            header::CONTENT_LENGTH,
+            header::ACCEPT_RANGES,
+            header::CONTENT_TYPE,
+            header::CONTENT_DISPOSITION,
+        ])
 }
 
 /// Builds the Axum router with provided services and a single shared `TelegramStreamerService`.

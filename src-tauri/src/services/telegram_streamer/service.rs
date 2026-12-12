@@ -645,6 +645,10 @@ pub struct OpenedRustStream {
     pub cancel: CancelToken,
 }
 
+/// Upper bound for diagnostic per-stream probe counters. These are not required
+/// for correctness, so the map is reset rather than growing for a whole session.
+const MAX_PROBE_COUNTERS: usize = 4096;
+
 /// In-process Rust Telegram media streamer service with explicit lifecycle & single-flight startup.
 pub struct TelegramStreamerService {
     backend: Arc<dyn StreamerBackend>,
@@ -1077,6 +1081,9 @@ impl TelegramStreamerService {
     /// Records and returns the 1-based probe/range request count for a registered stream.
     pub fn record_probe_request(&self, message_id: i32) -> u64 {
         if let Ok(mut probes) = self.probe_counts.lock() {
+            if !probes.contains_key(&message_id) && probes.len() >= MAX_PROBE_COUNTERS {
+                probes.clear();
+            }
             let entry = probes.entry(message_id).or_insert(0);
             *entry += 1;
             return *entry;
@@ -1119,6 +1126,9 @@ impl TelegramStreamerService {
             cache.insert(&active_scope, meta);
         }
         if let Ok(mut probes) = self.probe_counts.lock() {
+            if probes.len() >= MAX_PROBE_COUNTERS && !probes.contains_key(&bot_msg_id) {
+                probes.clear();
+            }
             probes.insert(bot_msg_id, 0);
         }
 

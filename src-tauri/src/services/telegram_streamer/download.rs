@@ -380,6 +380,8 @@ async fn fetch_block_with_retries<F: ChunkFetcher + ?Sized>(
     cache_ctx: Option<(&BlockCache, &str, i64)>,
 ) -> Result<Vec<u8>, StreamError> {
     let mut attempt = 0usize;
+    let mut migration_attempts = 0usize;
+    let mut auth_attempts = 0usize;
     let mut backoff = config.initial_backoff;
 
     loop {
@@ -436,10 +438,26 @@ async fn fetch_block_with_retries<F: ChunkFetcher + ?Sized>(
                 return Err(StreamError::CdnRedirect { dc_id });
             }
             Err(StreamError::DcMigration { target_dc }) => {
+                // Bound migration hops separately: a server that keeps answering
+                // with a migration (e.g. a DC loop) must not spin forever, but
+                // this must not consume the normal transient-retry budget either.
+                migration_attempts += 1;
+                if migration_attempts > config.max_retries {
+                    return Err(StreamError::DcMigration { target_dc });
+                }
+                if active_dc.load(Ordering::Acquire) == target_dc {
+                    // Already on the target DC: retrying would spin with no progress.
+                    return Err(StreamError::DcMigration { target_dc });
+                }
                 active_dc.store(target_dc, Ordering::Release);
                 continue;
             }
             Err(StreamError::AuthKeyUnregistered { dc_id: failed_dc }) => {
+                // Cap re-auth attempts for the same reason as DC migration above.
+                auth_attempts += 1;
+                if auth_attempts > config.max_retries {
+                    return Err(StreamError::AuthKeyUnregistered { dc_id: failed_dc });
+                }
                 fetcher.copy_auth_to_dc(failed_dc).await?;
                 continue;
             }
@@ -676,6 +694,84 @@ mod tests {
 
         let chunk = rx.recv().await.unwrap().unwrap();
         assert_eq!(chunk, vec![42u8; 128]);
+    }
+
+    struct AlwaysAuthErrorFetcher;
+
+    impl ChunkFetcher for AlwaysAuthErrorFetcher {
+        fn fetch_chunk<'a>(
+            &'a self,
+            _dc_id: i32,
+            _location: &'a tl::enums::InputFileLocation,
+            _offset: i64,
+            _limit: i32,
+        ) -> BoxFuture<'a, Result<FetchOutcome, StreamError>> {
+            Box::pin(async {
+                Err(StreamError::AuthKeyUnregistered { dc_id: 2 })
+            })
+        }
+
+        fn copy_auth_to_dc(&self, _target_dc: i32) -> BoxFuture<'_, Result<(), StreamError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_key_unregistered_retries_are_bounded() {
+        let mut cfg = DownloadConfig::default();
+        cfg.max_retries = 2;
+
+        let mut rx = stream_range(
+            Arc::new(AlwaysAuthErrorFetcher),
+            &sample_meta(64 * 1024),
+            ByteRange { start: 0, end: 127 },
+            cfg,
+            CancelToken::new(),
+        )
+        .unwrap();
+
+        let err = rx.recv().await.unwrap().unwrap_err();
+        assert!(matches!(err, StreamError::AuthKeyUnregistered { .. }));
+    }
+
+    struct AlwaysMigratingFetcher;
+
+    impl ChunkFetcher for AlwaysMigratingFetcher {
+        fn fetch_chunk<'a>(
+            &'a self,
+            dc_id: i32,
+            _location: &'a tl::enums::InputFileLocation,
+            _offset: i64,
+            _limit: i32,
+        ) -> BoxFuture<'a, Result<FetchOutcome, StreamError>> {
+            Box::pin(async move {
+                // Bounce between DCs so the migration never settles.
+                let target_dc = if dc_id == 2 { 4 } else { 2 };
+                Err(StreamError::DcMigration { target_dc })
+            })
+        }
+
+        fn copy_auth_to_dc(&self, _target_dc: i32) -> BoxFuture<'_, Result<(), StreamError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn dc_migration_retries_are_bounded() {
+        let mut cfg = DownloadConfig::default();
+        cfg.max_retries = 2;
+
+        let mut rx = stream_range(
+            Arc::new(AlwaysMigratingFetcher),
+            &sample_meta(64 * 1024),
+            ByteRange { start: 0, end: 127 },
+            cfg,
+            CancelToken::new(),
+        )
+        .unwrap();
+
+        let err = rx.recv().await.unwrap().unwrap_err();
+        assert!(matches!(err, StreamError::DcMigration { .. }));
     }
 
     #[tokio::test]

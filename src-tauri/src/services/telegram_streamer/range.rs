@@ -53,7 +53,8 @@ pub struct AlignedBlock {
 
 /// Parses an optional HTTP `Range` header against `total_size`.
 ///
-/// Supports `None` (full file), `bytes=<start>-<end>`, and `bytes=<start>-`.
+/// Supports `None` (full file), `bytes=<start>-<end>`, `bytes=<start>-`, and
+/// suffix ranges (`bytes=-<length>`).
 pub fn parse_http_range(header: Option<&str>, total_size: u64) -> Result<ByteRange, StreamError> {
     parse_http_range_inner(header, total_size).map(|(range, _)| range)
 }
@@ -118,9 +119,21 @@ fn parse_http_range_inner(
         .split_once('-')
         .ok_or_else(|| StreamError::InvalidRange("missing '-' separator".to_string()))?;
 
+    // Suffix range: `bytes=-N` means the final N bytes of the representation.
     if start_str.is_empty() {
-        return Err(StreamError::InvalidRange(
-            "suffix byte ranges are not supported".to_string(),
+        let suffix_len: u64 = end_str
+            .parse()
+            .map_err(|_| StreamError::InvalidRange("invalid suffix range length".to_string()))?;
+        if suffix_len == 0 {
+            return Err(StreamError::RangeNotSatisfiable { total_size });
+        }
+        let start = total_size.saturating_sub(suffix_len);
+        return Ok((
+            ByteRange {
+                start,
+                end: total_size - 1,
+            },
+            false,
         ));
     }
 
@@ -258,6 +271,27 @@ mod tests {
                 end: 999
             }
         );
+    }
+
+    #[test]
+    fn parses_suffix_ranges_as_the_final_bytes() {
+        assert_eq!(
+            parse_http_range(Some("bytes=-500"), 1000).unwrap(),
+            ByteRange {
+                start: 500,
+                end: 999
+            }
+        );
+        // A suffix larger than the file selects the whole representation.
+        assert_eq!(
+            parse_http_range(Some("bytes=-5000"), 1000).unwrap(),
+            ByteRange { start: 0, end: 999 }
+        );
+        // A zero-length suffix is unsatisfiable.
+        assert!(matches!(
+            parse_http_range(Some("bytes=-0"), 1000),
+            Err(StreamError::RangeNotSatisfiable { total_size: 1000 })
+        ));
     }
 
     #[test]

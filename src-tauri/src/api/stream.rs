@@ -53,7 +53,9 @@ struct RustStreamBody {
 
 impl Drop for RustStreamBody {
     fn drop(&mut self) {
-        let was_cancelled = !self.cancel.is_cancelled();
+        // Report whether cancellation was already requested before this drop,
+        // not the inverse (the drop itself always cancels the token below).
+        let was_cancelled = self.cancel.is_cancelled();
         self.cancel.cancel();
         self.streamer.unregister_stream(self.stream_id);
         log::info!(
@@ -155,6 +157,8 @@ pub async fn rust_stream_media_handler(
         format!("inline; filename=\"{safe_filename}\"")
     };
 
+    // CORS is applied centrally by `build_restricted_cors` in `server.rs`.
+    // A wildcard here would let any website read token-bearing media bytes.
     let mut builder = Response::builder()
         .status(status)
         .header(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"))
@@ -167,17 +171,6 @@ pub async fn rust_stream_media_handler(
             } else {
                 opened.meta.mime_type.as_str()
             },
-        )
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
-        .header(
-            header::ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static("GET, HEAD, OPTIONS"),
-        )
-        .header(
-            header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            HeaderValue::from_static(
-                "Content-Range, Content-Length, Accept-Ranges, Content-Type, Content-Disposition",
-            ),
         );
 
     if opened.is_partial {
@@ -397,6 +390,12 @@ mod tests {
         );
         assert_eq!(resp.headers().get(header::CONTENT_LENGTH).unwrap(), "500");
         assert_eq!(resp.headers().get(header::ACCEPT_RANGES).unwrap(), "bytes");
+        // The handler must not emit a wildcard CORS header; browser CORS is
+        // handled once by the restricted router layer in `server.rs`.
+        assert!(resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
         let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
         assert_eq!(&body[..], &payload[100..600]);
 

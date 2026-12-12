@@ -1,8 +1,13 @@
+use futures_util::StreamExt;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::LazyLock;
 use std::time::Duration;
+
+/// Hard cap for proxied subtitle downloads (5 MiB). Prevents an arbitrary HTTPS
+/// URL from streaming an unbounded body into memory.
+const MAX_SUBTITLE_BYTES: usize = 5 * 1024 * 1024;
 
 static SRT_TS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(\d{2}:\d{2}:\d{2}),(\d{3})").unwrap());
@@ -237,12 +242,25 @@ impl SubtitleService {
         if !resp.status().is_success() {
             return Err(format!("Subtitle provider returned HTTP {}", resp.status()));
         }
+        if resp
+            .content_length()
+            .map(|len| len > MAX_SUBTITLE_BYTES as u64)
+            .unwrap_or(false)
+        {
+            return Err("Subtitle file is too large (max 5 MB).".to_string());
+        }
 
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| format!("Failed to read subtitle response body: {e}"))?;
+        let mut body = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| format!("Failed to read subtitle response body: {e}"))?;
+            if body.len() + chunk.len() > MAX_SUBTITLE_BYTES {
+                return Err("Subtitle file is too large (max 5 MB).".to_string());
+            }
+            body.extend_from_slice(&chunk);
+        }
 
+        let text = String::from_utf8_lossy(&body);
         Ok(convert_to_webvtt(&text))
     }
 }

@@ -27,6 +27,8 @@ pub struct CachedStreamEntry {
     pub account_scope: String,
     pub meta: ForwardedDocumentMeta,
     pub inserted_at: Instant,
+    /// Last read time; drives LRU eviction (TTL still uses `inserted_at`).
+    pub last_used_at: Instant,
 }
 
 /// In-memory LRU/TTL cache keyed by `(account_scope, forwarded_message_id)`.
@@ -47,24 +49,29 @@ impl DocumentCache {
 
     pub fn insert(&mut self, account_scope: &str, meta: ForwardedDocumentMeta) {
         self.evict_expired();
-        if self.entries.len() >= self.max_entries {
+        let key = (account_scope.to_string(), meta.forwarded_message_id);
+
+        // Re-inserting an existing key refreshes it in place and must not evict
+        // an unrelated entry just because the cache is full.
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries {
             if let Some(oldest_key) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, v)| v.inserted_at)
+                .min_by_key(|(_, v)| v.last_used_at)
                 .map(|(k, _)| k.clone())
             {
                 self.entries.remove(&oldest_key);
             }
         }
 
-        let key = (account_scope.to_string(), meta.forwarded_message_id);
+        let now = Instant::now();
         self.entries.insert(
             key,
             CachedStreamEntry {
                 account_scope: account_scope.to_string(),
                 meta,
-                inserted_at: Instant::now(),
+                inserted_at: now,
+                last_used_at: now,
             },
         );
     }
@@ -82,7 +89,11 @@ impl DocumentCache {
             return None;
         }
 
-        self.entries.get(&key).map(|entry| entry.meta.clone())
+        let now = Instant::now();
+        self.entries.get_mut(&key).map(|entry| {
+            entry.last_used_at = now;
+            entry.meta.clone()
+        })
     }
 
     pub fn clear(&mut self) {
@@ -263,6 +274,39 @@ mod tests {
 
         cache.clear();
         assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn refreshing_existing_entry_does_not_evict_others() {
+        let mut cache = DocumentCache::new(2, Duration::from_secs(60));
+        cache.insert("owner:acct_a", meta(1));
+        cache.insert("owner:acct_a", meta(2));
+
+        // Re-inserting key 1 must replace it, not evict key 2.
+        cache.insert("owner:acct_a", meta(1));
+
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get("owner:acct_a", 1).is_some());
+        assert!(cache.get("owner:acct_a", 2).is_some());
+    }
+
+    #[test]
+    fn evicts_least_recently_used_entry() {
+        let mut cache = DocumentCache::new(2, Duration::from_secs(60));
+        cache.insert("owner:acct_a", meta(1));
+        std::thread::sleep(Duration::from_millis(2));
+        cache.insert("owner:acct_a", meta(2));
+        std::thread::sleep(Duration::from_millis(2));
+
+        // Touch entry 1 so entry 2 becomes the least recently used.
+        assert!(cache.get("owner:acct_a", 1).is_some());
+        std::thread::sleep(Duration::from_millis(2));
+        cache.insert("owner:acct_a", meta(3));
+
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get("owner:acct_a", 1).is_some());
+        assert!(cache.get("owner:acct_a", 2).is_none());
+        assert!(cache.get("owner:acct_a", 3).is_some());
     }
 
     #[test]
