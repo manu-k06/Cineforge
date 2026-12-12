@@ -9,8 +9,21 @@ const ROLE_WEIGHT: Record<AppRole, number> = {
   super_admin: 3,
 }
 
-// Per-isolate sliding-window rate limiter (pairs with Cloudflare edge WAF rules)
+// Per-isolate sliding-window rate limiter (pairs with Cloudflare edge WAF rules).
+// This is advisory only: each isolate has its own counters, so it cannot enforce
+// a global limit across Cloudflare's fleet.
 const rateBuckets = new Map<string, { count: number; resetAt: number }>()
+const RATE_BUCKET_SWEEP_INTERVAL_MS = 60_000
+let lastRateBucketSweepAt = 0
+
+// Drop expired buckets so the map cannot grow without bound with unique IPs.
+function sweepExpiredRateBuckets(now: number) {
+  if (now - lastRateBucketSweepAt < RATE_BUCKET_SWEEP_INTERVAL_MS) return
+  lastRateBucketSweepAt = now
+  for (const [key, bucket] of rateBuckets) {
+    if (bucket.resetAt <= now) rateBuckets.delete(key)
+  }
+}
 
 export function createSupabaseAdmin(env: Env) {
   return createClient(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY, {
@@ -32,6 +45,7 @@ export function rateLimit(prefix: string, maxRequests: number, windowMs: number)
     const ip = c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for') || 'unknown'
     const key = `${prefix}:${ip}`
     const now = Date.now()
+    sweepExpiredRateBuckets(now)
     const bucket = rateBuckets.get(key)
 
     if (!bucket || bucket.resetAt <= now) {

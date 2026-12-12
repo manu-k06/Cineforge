@@ -656,6 +656,15 @@ const updateUserSchema = z.object({
   status: z.enum(['active', 'suspended']).optional(),
 })
 
+// Higher number = more privileged. Used to stop lower-ranked actors from
+// modifying peers or superiors (e.g. an admin suspending a super_admin).
+const ROLE_RANK: Record<string, number> = {
+  user: 0,
+  moderator: 1,
+  admin: 2,
+  super_admin: 3,
+}
+
 app.patch('/v1/admin/users/:id', requireMinRole('admin'), async (c) => {
   const targetId = c.req.param('id')
   const body = await c.req.json().catch(() => null)
@@ -676,6 +685,15 @@ app.patch('/v1/admin/users/:id', requireMinRole('admin'), async (c) => {
     .select('role, status')
     .eq('user_id', targetId)
     .maybeSingle()
+
+  const actorRank = ROLE_RANK[actorRole] ?? 0
+  const targetRank = ROLE_RANK[existing?.role ?? 'user'] ?? 0
+  if (targetRank >= actorRank) {
+    return c.json(
+      { error: 'Cannot modify a user with equal or higher privileges.' },
+      403
+    )
+  }
 
   const nextRole = parsed.data.role ?? existing?.role ?? 'user'
   const nextStatus = parsed.data.status ?? existing?.status ?? 'active'
