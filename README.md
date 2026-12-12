@@ -4,7 +4,7 @@
 
 Cineforge is a Windows desktop movie discovery and streaming application built with React, Tauri, and Rust. It lets users discover titles, connect a Telegram account, browse available media files, and play selected streams through an embedded LibVLC player.
 
-The current desktop release is **1.2.2**.
+The current desktop release is **1.2.4**.
 
 ## Features
 
@@ -26,7 +26,7 @@ Download the latest Windows installer from:
 
 <https://github.com/manu-k06/Cineforge/releases/latest>
 
-For Cineforge 1.2.2, both NSIS and MSI installers are available on the [v1.2.2 release page](https://github.com/manu-k06/Cineforge/releases/tag/v1.2.2).
+For Cineforge 1.2.4, both NSIS and MSI installers are available on the [v1.2.4 release page](https://github.com/manu-k06/Cineforge/releases/tag/v1.2.4).
 
 ## Requirements
 
